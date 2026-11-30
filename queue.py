@@ -604,6 +604,14 @@ class QueueItem:
 
 
 @dataclass
+class CqLever:
+    """Priority lever matching the directive after CQ/QRZ (e.g. DX, POTA)."""
+
+    tag: str
+    weight: int = 10
+
+
+@dataclass
 class DecodeSnap:
     ident: str
     time: int
@@ -645,6 +653,13 @@ class CallQueue:
         self.active_started: float = 0.0
         self.cycles_on_active = 0
         self.heard_reply = False
+        # After Skip/timeout Halt, WSJT-X often still reports the old DX + Enable Tx
+        # for a bit; treat that leftover as not "busy" so the next queued CQ can fire.
+        self._skip_ignore_dx: Optional[str] = None
+        self._skip_ignore_until: float = 0.0
+        # CQ/QRZ directive levers (e.g. DX, POTA). Higher weight wins; any lever
+        # outranks the normal callsign queue.
+        self.cq_levers: list[CqLever] = []
         self.log: list[str] = []
         self.recent_cqs: list[dict[str, Any]] = []  # one entry per callsign
         self._last_decode_period = 0.0
@@ -660,7 +675,7 @@ class CallQueue:
         if not self.state_path:
             return
         data = {
-            "version": 1,
+            "version": 2,
             "queue": [
                 {
                     "call": i.call,
@@ -669,6 +684,9 @@ class CallQueue:
                     "added": i.added,
                 }
                 for i in self.queue
+            ],
+            "cq_levers": [
+                {"tag": lev.tag, "weight": lev.weight} for lev in self.cq_levers
             ],
         }
         path = self.state_path
@@ -680,8 +698,29 @@ class CallQueue:
         except OSError as exc:
             self.event(f"queue save failed: {exc}")
 
+    @staticmethod
+    def _parse_levers(raw_levers: Any) -> list[CqLever]:
+        if not isinstance(raw_levers, list):
+            return []
+        out: list[CqLever] = []
+        seen: set[str] = set()
+        for raw in raw_levers:
+            if not isinstance(raw, dict):
+                continue
+            tag = str(raw.get("tag") or "").strip().upper()
+            if not tag or tag in seen:
+                continue
+            seen.add(tag)
+            try:
+                weight = int(raw.get("weight", 10))
+            except (TypeError, ValueError):
+                weight = 10
+            out.append(CqLever(tag=tag, weight=weight))
+        out.sort(key=lambda lev: (-lev.weight, lev.tag))
+        return out
+
     def load_state(self) -> int:
-        """Load persisted queue. Returns number of restored callsigns."""
+        """Load persisted queue + CQ levers. Returns number of restored callsigns."""
         if not self.state_path or not self.state_path.is_file():
             return 0
         try:
@@ -689,39 +728,48 @@ class CallQueue:
         except (OSError, json.JSONDecodeError) as exc:
             self.event(f"queue load failed: {exc}")
             return 0
-        items = data.get("queue") if isinstance(data, dict) else None
-        if not isinstance(items, list):
+        if not isinstance(data, dict):
             return 0
+        items = data.get("queue")
         restored: list[QueueItem] = []
         seen: set[str] = set()
-        for raw in items:
-            if not isinstance(raw, dict):
-                continue
-            call = str(raw.get("call") or "").strip().upper()
-            if not call or call in seen:
-                continue
-            seen.add(call)
-            try:
-                added = float(raw.get("added") or time.time())
-            except (TypeError, ValueError):
-                added = time.time()
-            try:
-                attempts = int(raw.get("attempts") or 0)
-            except (TypeError, ValueError):
-                attempts = 0
-            restored.append(
-                QueueItem(
-                    call=call,
-                    note=str(raw.get("note") or ""),
-                    attempts=max(0, attempts),
-                    added=added,
+        if isinstance(items, list):
+            for raw in items:
+                if not isinstance(raw, dict):
+                    continue
+                call = str(raw.get("call") or "").strip().upper()
+                if not call or call in seen:
+                    continue
+                seen.add(call)
+                try:
+                    added = float(raw.get("added") or time.time())
+                except (TypeError, ValueError):
+                    added = time.time()
+                try:
+                    attempts = int(raw.get("attempts") or 0)
+                except (TypeError, ValueError):
+                    attempts = 0
+                restored.append(
+                    QueueItem(
+                        call=call,
+                        note=str(raw.get("note") or ""),
+                        attempts=max(0, attempts),
+                        added=added,
+                    )
                 )
-            )
+        levers = self._parse_levers(data.get("cq_levers"))
         with self.lock:
             self.queue = restored
+            self.cq_levers = levers
             n = len(self.queue)
+            n_lev = len(self.cq_levers)
         if n:
             self.event(f"restored {n} queued call(s) from {self.state_path}")
+        if n_lev:
+            self.event(
+                f"restored {n_lev} CQ lever(s): "
+                + ", ".join(f"{lev.tag}={lev.weight}" for lev in levers)
+            )
         return n
 
     def snapshot(self) -> dict[str, Any]:
@@ -735,6 +783,9 @@ class CallQueue:
                 row = dict(e)
                 row["age_s"] = max(0, int(now - e["t"]))
                 row["queued"] = e["call"] in queued_calls
+                lw = self._lever_weight_locked(e.get("dir") or "")
+                row["lever_weight"] = lw
+                row["lever_tag"] = self._matching_lever_tag_locked(e.get("dir") or "")
                 cqs.append(row)
             return {
                 "armed": self.armed,
@@ -761,6 +812,9 @@ class CallQueue:
                 "cty": str(self.cty.path) if self.cty else None,
                 "logged_day": self.logged_day,
                 "logged_today": sorted(self.logged_today),
+                "cq_levers": [
+                    {"tag": lev.tag, "weight": lev.weight} for lev in self.cq_levers
+                ],
                 "queue": [
                     {"call": i.call, "note": i.note, "attempts": i.attempts, "added": i.added}
                     for i in self.queue
@@ -896,20 +950,120 @@ class CallQueue:
             self.event(f"moved {call} {direction}")
         return f"moved {call} {direction}"
 
-    def _higher_priority_fresh_locked(self, target: str) -> Optional[str]:
-        """If a station above `target` CQ'd recently, return that callsign."""
-        now = time.time()
-        fresh = {
-            e["call"]
-            for e in self.recent_cqs
-            if now - float(e["t"]) <= PRIORITY_FRESH_S
-        }
-        for item in self.queue:
-            if item.call == target:
-                return None
-            if item.call in fresh:
-                return item.call
+    def reorder(self, call: str, index: int) -> str:
+        """Move ``call`` to absolute queue index (0 = top)."""
+        call = call.strip().upper()
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return "index must be integer"
+        with self.lock:
+            idx = next((i for i, q in enumerate(self.queue) if q.call == call), -1)
+            if idx < 0:
+                return f"{call} not in queue"
+            if not self.queue:
+                return "queue empty"
+            index = max(0, min(index, len(self.queue) - 1))
+            if idx == index:
+                return f"{call} unchanged"
+            item = self.queue.pop(idx)
+            self.queue.insert(index, item)
+            self._save_locked()
+            self.event(f"moved {call} to #{index + 1}")
+        return f"moved {call} to #{index + 1}"
+
+    def add_lever(self, tag: str, weight: int = 10) -> str:
+        tag = (tag or "").strip().upper()
+        if not tag:
+            return "empty lever tag"
+        if any(ch.isspace() for ch in tag):
+            return "lever tag must be a single token (e.g. DX, POTA)"
+        try:
+            weight = int(weight)
+        except (TypeError, ValueError):
+            return "weight must be integer"
+        with self.lock:
+            for lev in self.cq_levers:
+                if lev.tag == tag:
+                    lev.weight = weight
+                    self.cq_levers.sort(key=lambda x: (-x.weight, x.tag))
+                    self._save_locked()
+                    self.event(f"CQ lever {tag} weight → {weight}")
+                    return f"updated lever {tag}={weight}"
+            self.cq_levers.append(CqLever(tag=tag, weight=weight))
+            self.cq_levers.sort(key=lambda x: (-x.weight, x.tag))
+            self._save_locked()
+            self.event(f"CQ lever added {tag}={weight}")
+        return f"added lever {tag}={weight}"
+
+    def remove_lever(self, tag: str) -> str:
+        tag = (tag or "").strip().upper()
+        with self.lock:
+            before = len(self.cq_levers)
+            self.cq_levers = [lev for lev in self.cq_levers if lev.tag != tag]
+            if len(self.cq_levers) == before:
+                return f"{tag} not a lever"
+            self._save_locked()
+            self.event(f"CQ lever removed {tag}")
+        return f"removed lever {tag}"
+
+    def _lever_weight_locked(self, dir_str: str) -> Optional[int]:
+        """Best matching lever weight for a CQ directive, or None."""
+        if not dir_str or not self.cq_levers:
+            return None
+        full = dir_str.strip().upper()
+        tokens = set(full.split())
+        best: Optional[int] = None
+        for lev in self.cq_levers:
+            if lev.tag == full or lev.tag in tokens:
+                if best is None or lev.weight > best:
+                    best = lev.weight
+        return best
+
+    def _matching_lever_tag_locked(self, dir_str: str) -> Optional[str]:
+        if not dir_str or not self.cq_levers:
+            return None
+        full = dir_str.strip().upper()
+        tokens = set(full.split())
+        best_tag: Optional[str] = None
+        best_w: Optional[int] = None
+        for lev in self.cq_levers:
+            if lev.tag == full or lev.tag in tokens:
+                if best_w is None or lev.weight > best_w:
+                    best_w = lev.weight
+                    best_tag = lev.tag
+        return best_tag
+
+    def _cq_priority_score_locked(self, call: str, dir_str: str) -> Optional[int]:
+        """Priority for a CQ candidate. Lever matches always beat the callsign queue."""
+        w = self._lever_weight_locked(dir_str)
+        if w is not None:
+            return 1_000_000 + int(w)
+        idx = next((i for i, q in enumerate(self.queue) if q.call == call), -1)
+        if idx >= 0:
+            return 100_000 - idx
         return None
+
+    def _higher_priority_fresh_locked(
+        self, target: str, dir_str: str = ""
+    ) -> Optional[str]:
+        """If a higher-priority station CQ'd recently, return that callsign."""
+        my = self._cq_priority_score_locked(target, dir_str)
+        if my is None:
+            return None
+        now = time.time()
+        best_call: Optional[str] = None
+        best_score = my
+        for e in self.recent_cqs:
+            if now - float(e["t"]) > PRIORITY_FRESH_S:
+                continue
+            if e["call"] == target:
+                continue
+            sc = self._cq_priority_score_locked(e["call"], e.get("dir") or "")
+            if sc is not None and sc > best_score:
+                best_score = sc
+                best_call = e["call"]
+        return best_call
 
     def arm(self, value: bool) -> str:
         with self.lock:
@@ -921,13 +1075,39 @@ class CallQueue:
         return "armed" if value else "disarmed"
 
     def skip(self) -> str:
+        """Abandon the current hunt/call and look for the next queued CQ.
+
+        Target resolution (first match wins):
+        1. ``active`` — station we already Replied to
+        2. WSJT-X ``dx_call`` if that call is still queued
+        3. Head of the queue — next station we are waiting to hear CQ
+        """
         with self.lock:
+            dx = (self.status.get("dx_call") or "").upper()
             call = self.active
-            ident = self.ident
+            if not call and dx and any(i.call == dx for i in self.queue):
+                call = dx
+            if not call and self.queue:
+                call = self.queue[0].call
             if not call:
                 return "nothing to skip"
-            self._drop_active_locked("skipped")
-        self._send(pack_halt_tx(ident, auto_tx_only=False))
+            ident = self.ident
+            was_active = self.active == call
+            self.queue = [i for i in self.queue if i.call != call]
+            if self.active == call:
+                self.active = None
+                self.cycles_on_active = 0
+                self.heard_reply = False
+            self._skip_ignore_dx = call
+            self._skip_ignore_until = time.time() + 45.0
+            self._save_locked()
+            self.event(f"{call}: skipped — looking for next queued CQ")
+            should_halt = was_active or dx == call
+        if should_halt:
+            self._send(pack_halt_tx(ident, auto_tx_only=False))
+        self._highlight(ident, call, queued=False)
+        # If another queued station CQ'd recently, Reply immediately.
+        self._try_next_queued_cq()
         return f"skipped {call}"
 
     def halt(self) -> str:
@@ -949,6 +1129,8 @@ class CallQueue:
         self.active = None
         self.cycles_on_active = 0
         self.heard_reply = False
+        self._skip_ignore_dx = call
+        self._skip_ignore_until = time.time() + 45.0
         self._save_locked()
 
     def _busy_locked(self) -> bool:
@@ -956,9 +1138,101 @@ class CallQueue:
         if st.get("transmitting"):
             return True
         if st.get("tx_enabled") and st.get("dx_call"):
+            dx = (st.get("dx_call") or "").upper()
+            if (
+                self._skip_ignore_dx
+                and dx == self._skip_ignore_dx
+                and time.time() < self._skip_ignore_until
+            ):
+                return False
             # A QSO is already in progress (ours or the operator's).
             return True
         return False
+
+    def _try_next_queued_cq(self) -> None:
+        """Reply to the highest-priority fresh CQ (lever or queue), if any."""
+        snap: Optional[DecodeSnap] = None
+        highlight_call: Optional[str] = None
+        with self.lock:
+            if not self.armed or self.active:
+                return
+            if self.status.get("transmitting"):
+                return
+            special = self.status.get("special_op") or 0
+            if special in (6, 7):
+                return
+            now = time.time()
+            fresh = [
+                e
+                for e in self.recent_cqs
+                if now - float(e["t"]) <= PRIORITY_FRESH_S
+                and e.get("message")
+                and e.get("mode")
+            ]
+            if not fresh:
+                return
+            band = hz_to_band(self.status["dial_freq"]) if self.status.get("dial_freq") else ""
+            mode_name = (self.status.get("mode") or "").upper()
+            self._roll_logged_day_locked()
+            ranked: list[tuple[int, dict[str, Any]]] = []
+            for e in fresh:
+                target = e["call"]
+                if self.skip_b4 and (
+                    target in self.logged_today or (target, band, mode_name) in self.worked
+                ):
+                    continue
+                sc = self._cq_priority_score_locked(target, e.get("dir") or "")
+                if sc is None:
+                    continue
+                ranked.append((sc, e))
+            if not ranked:
+                return
+            ranked.sort(key=lambda pair: pair[0], reverse=True)
+            _sc, e = ranked[0]
+            target = e["call"]
+            dx = (self.status.get("dx_call") or "").upper()
+            if self._busy_locked() and dx not in ("", target):
+                return
+            self.active = target
+            self.active_started = now
+            self.cycles_on_active = 0
+            self.heard_reply = False
+            for item in self.queue:
+                if item.call == target:
+                    item.attempts += 1
+                    break
+            self._save_locked()
+            msg = str(e["message"])
+            lever = self._matching_lever_tag_locked(e.get("dir") or "")
+            why = f"lever {lever}" if lever else "next after skip"
+            self.event(f"REPLY → {msg}  ({why}, snr {e['snr']}, df {e['df']})")
+            snap = DecodeSnap(
+                ident=self.ident,
+                time=int(e.get("time") or 0),
+                snr=int(e["snr"]),
+                dt=float(e.get("dt") or 0.0),
+                df=int(e["df"]),
+                mode=str(e["mode"]),
+                message=msg,
+                low_confidence=bool(e.get("low_confidence")),
+            )
+            highlight_call = target
+        if snap is None:
+            return
+        pkt = pack_reply(
+            snap.ident,
+            snap.time,
+            snap.snr,
+            snap.dt,
+            snap.df,
+            snap.mode,
+            snap.message,
+            snap.low_confidence,
+            modifiers=MOD_NONE,
+        )
+        self._send(pkt)
+        if highlight_call:
+            self._highlight(snap.ident, highlight_call, queued=True)
 
     def on_status(self, ident: str, st: dict[str, Any], peer: tuple[str, int]) -> None:
         halt_ident = None
@@ -989,6 +1263,7 @@ class CallQueue:
             self._send(pack_halt_tx(halt_ident, auto_tx_only=False))
             if halt_call:
                 self._highlight(halt_ident, halt_call, queued=False)
+            self._try_next_queued_cq()
 
     def on_clear(self) -> None:
         # Band Activity was erased: prior decodes can no longer be Replied to.
@@ -1067,7 +1342,11 @@ class CallQueue:
                         "dir": cq["dir"],
                         "grid": cq["grid"],
                         "snr": dec["snr"],
+                        "dt": dec["dt"],
                         "df": dec["df"],
+                        "mode": dec["mode"],
+                        "time": dec["time"],
+                        "low_confidence": dec["low_confidence"],
                         "message": msg,
                         "t": time.time(),
                     }
@@ -1115,10 +1394,12 @@ class CallQueue:
                         highlight_call = callback_from
                     # else Auto Seq already running — leave it alone
 
-            # --- Queued CQ auto-call (skipped if callback already set a Reply) ---
+            # --- CQ auto-call: levers beat queue; skipped if callback already set Reply ---
             if snap is None and cq:
                 target = cq["call"]
-                if any(i.call == target for i in self.queue):
+                dir_str = cq.get("dir") or ""
+                score = self._cq_priority_score_locked(target, dir_str)
+                if score is not None:
                     self._roll_logged_day_locked()
                     if self.skip_b4 and (
                         target in self.logged_today or (target, band, mode_name) in self.worked
@@ -1129,8 +1410,9 @@ class CallQueue:
                             else f"already logged this session on {band} {mode_name}"
                         )
                         self.event(f"{target} skipped ({why})")
-                        self.queue = [i for i in self.queue if i.call != target]
-                        self._save_locked()
+                        if any(i.call == target for i in self.queue):
+                            self.queue = [i for i in self.queue if i.call != target]
+                            self._save_locked()
                     elif special in (6, 7):  # Fox / Hound
                         self.event(
                             f"not calling {target}: special op mode is {SPECIAL_OP.get(special)}"
@@ -1154,8 +1436,7 @@ class CallQueue:
                                 snap = self._make_snap_locked(ident, dec, msg)
                                 highlight_call = target
                     else:
-                        # Top-down: defer if a higher queue entry is also calling CQ.
-                        blocker = self._higher_priority_fresh_locked(target)
+                        blocker = self._higher_priority_fresh_locked(target, dir_str)
                         if not blocker:
                             self.active = target
                             self.active_started = time.time()
@@ -1166,8 +1447,10 @@ class CallQueue:
                                     i.attempts += 1
                                     break
                             self._save_locked()
+                            lever = self._matching_lever_tag_locked(dir_str)
+                            via = f", lever {lever}" if lever else ""
                             self.event(
-                                f"REPLY → {msg}  (snr {dec['snr']}, df {dec['df']}, mode {dec['mode']!r})"
+                                f"REPLY → {msg}  (snr {dec['snr']}, df {dec['df']}, mode {dec['mode']!r}{via})"
                             )
                             snap = self._make_snap_locked(ident, dec, msg)
                             highlight_call = target
@@ -1282,13 +1565,29 @@ HTML = """<!DOCTYPE html>
  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
  button,input{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #555;background:#222;color:#eee}
  button.arm{background:#245c24} button.disarm,button.halt{background:#6b1d1d}
- button.move{padding:4px 8px;min-width:2em}
  table{border-collapse:collapse;width:100%;margin:12px 0}
  th,td{text-align:left;padding:4px 8px;border-bottom:1px solid #333}
  .ok{color:#8d8} .bad{color:#f88} .muted{color:#aaa}
  pre{background:#1a1a1a;padding:8px;overflow:auto;height:200px}
  tr.queued{background:#2a2810}
  tr.queued td{border-bottom-color:#4a4520}
+ tr.active-call{background:#1a3320;outline:1px solid #3a7a4a}
+ tr.active-call td{border-bottom-color:#3a7a4a}
+ tr.active-call td.callsign{color:#b6f0c0;font-weight:700}
+ .calling-badge{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:4px;
+   background:#2f6b3c;color:#d8ffe0;font-size:11px;font-weight:700;letter-spacing:.02em;
+   vertical-align:middle}
+ .drag-handle{width:1.6em;cursor:grab;color:#888;user-select:none;text-align:center;
+   font-size:1.05rem;letter-spacing:-.05em}
+ .drag-handle:active{cursor:grabbing}
+ tr.dragging{opacity:.45}
+ tr.drag-over{box-shadow:inset 0 2px 0 #6af}
+ #queue tbody tr[data-call]{cursor:default}
+ tr.lever-hit{background:#1a2438}
+ tr.lever-hit td{border-bottom-color:#3a5080}
+ .lever-badge{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;
+   background:#3a5080;color:#cfe0ff;font-size:11px;font-weight:700;vertical-align:middle}
+ #lever_weight{width:5.5em}
  .tip{position:relative;cursor:help;border-bottom:1px dotted #666}
  .tip:hover::after{
    content:attr(data-tip);position:absolute;left:0;top:calc(100% + 6px);z-index:40;
@@ -1338,7 +1637,7 @@ HTML = """<!DOCTYPE html>
   <button class="arm tip" data-tip="Enable auto-calling: reply to queued CQs and pick up stations that call you back." onclick="post('/api/arm')">Arm</button>
   <button class="disarm tip" data-tip="Stop starting new QSOs. Does not send Halt Tx by itself." onclick="post('/api/disarm')">Disarm</button>
   <button class="halt tip" data-tip="Send Halt Tx to WSJT-X and disarm immediately." onclick="post('/api/halt')">Halt Tx + disarm</button>
-  <button class="tip" data-tip="Drop the current target from the queue, clear active, and Halt Tx." onclick="post('/api/skip')">Skip current</button>
+  <button class="tip" data-tip="Drop the current call (active, DX if queued, or top of queue), Halt Tx if needed, and Reply to the next fresh queued CQ if one is available." onclick="post('/api/skip')">Skip current</button>
   <label class="muted tip" data-tip="Unanswered TX periods before giving up on a queued CQ. Callbacks are exempt and run until logged.">TX turns
     <select id="tx_turns" onchange="post('/api/tx-turns',{turns:+this.value})">
       <option value="1">1</option>
@@ -1361,10 +1660,20 @@ HTML = """<!DOCTYPE html>
   </label>
 </div>
 <div class="row">
-  <h2 class="tip" style="margin:0;flex:1" data-tip="Stations to answer on their next CQ/QRZ. Higher rows win when two are calling. Persisted on disk.">Queue</h2>
+  <h2 class="tip" style="margin:0;flex:1" data-tip="CQ/QRZ directive tags (the token after CQ, e.g. DX or POTA). Matching CQs outrank the callsign queue. Higher weight wins among levers.">CQ priority levers</h2>
+</div>
+<div class="row">
+  <input id="lever_tag" class="tip" data-tip="Directive after CQ/QRZ, e.g. DX, POTA, NA. Single token." placeholder="DX / POTA / …" onkeydown="if(event.key==='Enter')addLever()">
+  <input id="lever_weight" class="tip" type="number" min="1" step="1" value="10" style="width:5.5em"
+         data-tip="Priority weight. Higher number wins over lower levers and always over the callsign queue." title="weight">
+  <button class="tip" data-tip="Add or update this CQ directive lever." onclick="addLever()">Add lever</button>
+</div>
+<table id="levers"><thead><tr><th>Tag</th><th>Weight</th><th></th></tr></thead><tbody></tbody></table>
+<div class="row">
+  <h2 class="tip" style="margin:0;flex:1" data-tip="Stations to answer on their next CQ/QRZ. Drag rows to reorder — higher rows win when two are calling. CQ levers still outrank this list. Persisted on disk.">Queue</h2>
   <button class="tip" data-tip="Empty the entire queue and clear the active target. Does not Halt Tx by itself." onclick="if(confirm('Clear the entire queue?'))post('/api/queue/clear')">Clear queue</button>
 </div>
-<table id="queue"><thead><tr><th></th><th>Call</th><th>Note</th><th>Attempts</th><th></th></tr></thead><tbody></tbody></table>
+<table id="queue"><thead><tr><th class="tip" data-tip="Drag the handle to reorder."></th><th>Call</th><th>Note</th><th>Attempts</th><th></th></tr></thead><tbody></tbody></table>
 <div class="row">
   <h2 class="tip" style="margin:0;flex:1" data-tip="Deduped CQ/QRZ decodes. Age since last heard. Logged-today UTC calls are hidden. DXCC from cty.dat.">Recent CQs</h2>
   <label class="muted tip" data-tip="How already-queued callsigns appear in Recent CQs: none, highlight, hide queue button, or both.">Queued stations
@@ -1411,7 +1720,11 @@ function ageLabel(sec){
   const h = Math.floor(m / 60), rm = m % 60;
   return rm ? (h + 'h ' + rm + 'm') : (h + 'h');
 }
+let queueDragging = false;
+let dragCall = null;
+
 async function refresh(){
+  if(queueDragging) return;
   const s = await (await fetch('/api/status')).json();
   const st = s.status || {};
   document.getElementById('state').innerHTML =
@@ -1443,27 +1756,51 @@ async function refresh(){
   const style = s.queued_cq_style || 'both';
   const doHighlight = style === 'highlight' || style === 'both';
   const hideBtn = style === 'hide_btn' || style === 'both';
-  document.querySelector('#queue tbody').innerHTML = (s.queue||[]).map((i, idx, arr) =>
-    `<tr><td>
-       <button class="move tip" data-tip="Move higher in the queue (answered first when several are calling)." data-call="${attr(i.call)}" onclick="move(this.dataset.call,'up')" ${idx===0?'disabled':''}>↑</button>
-       <button class="move tip" data-tip="Move lower in the queue." data-call="${attr(i.call)}" onclick="move(this.dataset.call,'down')" ${idx===arr.length-1?'disabled':''}>↓</button>
-     </td><td>${esc(i.call)}</td><td>${esc(i.note||'')}</td><td title="How many times auto-Reply has been started for this call">${i.attempts}</td>
-     <td><button class="tip" data-tip="Remove this callsign from the queue." data-call="${attr(i.call)}" onclick="rm(this.dataset.call)">remove</button></td></tr>`
-  ).join('') || '<tr><td colspan=5 class="muted">empty</td></tr>';
+  document.querySelector('#levers tbody').innerHTML = (s.cq_levers||[]).map(lev =>
+    `<tr><td><strong>${esc(lev.tag)}</strong></td>
+     <td><input class="tip" type="number" min="1" step="1" value="${esc(String(lev.weight))}"
+          data-tip="Higher weight wins among levers." data-tag="${attr(lev.tag)}"
+          onchange="post('/api/levers',{tag:this.dataset.tag,weight:+this.value})" style="width:5.5em"></td>
+     <td><button class="tip" data-tip="Remove this CQ lever." data-tag="${attr(lev.tag)}"
+          onclick="post('/api/levers/delete',{tag:this.dataset.tag})">remove</button></td></tr>`
+  ).join('') || '<tr><td colspan=3 class="muted">none — add DX, POTA, … to auto-call those CQs above the queue</td></tr>';
+  document.querySelector('#queue tbody').innerHTML = (s.queue||[]).map((i) => {
+    const isActive = !!s.active && s.active === i.call;
+    const badge = isActive
+      ? (s.heard_reply
+          ? '<span class="calling-badge tip" data-tip="In a callback QSO with this station until logged.">QSO</span>'
+          : '<span class="calling-badge tip" data-tip="Currently calling this station ('+esc(String(s.cycles_on_active||0))+'/'+esc(String(s.timeout_cycles||3))+' TX turns).">calling</span>')
+      : '';
+    const rowCls = isActive ? ' class="active-call"' : '';
+    return `<tr${rowCls} data-call="${attr(i.call)}"><td class="drag-handle tip" draggable="true" data-tip="Drag to reorder (higher = higher priority)">⠿</td>
+     <td class="callsign">${esc(i.call)}${badge}</td><td>${esc(i.note||'')}</td><td title="How many times auto-Reply has been started for this call">${i.attempts}</td>
+     <td><button class="tip" data-tip="Remove this callsign from the queue." data-call="${attr(i.call)}" onclick="rm(this.dataset.call)">remove</button></td></tr>`;
+  }).join('') || '<tr><td colspan=5 class="muted">empty</td></tr>';
   document.querySelector('#cqs tbody').innerHTML = (s.recent_cqs||[]).map(i => {
     const queued = !!i.queued;
-    const cls = (queued && doHighlight) ? ' class="queued"' : '';
+    const lever = i.lever_tag;
+    const cls = lever ? ' class="lever-hit"' : ((queued && doHighlight) ? ' class="queued"' : '');
+    const leverBadge = lever
+      ? `<span class="lever-badge tip" data-tip="Matches CQ lever ${esc(lever)} (weight ${esc(String(i.lever_weight))}). Outranks the callsign queue.">${esc(lever)}:${esc(String(i.lever_weight))}</span>`
+      : '';
     let action = '';
     if(queued && hideBtn){
       action = '<span class="muted tip" data-tip="Already in the queue.">queued</span>';
     } else {
       action = `<button class="tip" data-tip="Add this callsign to the queue." data-call="${attr(i.call)}" onclick="post('/api/queue',{call:this.dataset.call})">queue</button>`;
     }
-    return `<tr${cls}><td>${esc(i.call)}</td><td class="muted tip" data-tip="Time since this station's last CQ/QRZ decode.">${ageLabel(i.age_s)}</td><td>${i.snr}</td><td>${i.df}</td><td>${esc(i.message)}</td>
+    return `<tr${cls}><td>${esc(i.call)}${leverBadge}</td><td class="muted tip" data-tip="Time since this station's last CQ/QRZ decode.">${ageLabel(i.age_s)}</td><td>${i.snr}</td><td>${i.df}</td><td>${esc(i.message)}</td>
      <td class="muted tip" data-tip="DXCC entity from cty.dat (not sent over UDP).">${esc(dxccLabel(i))}</td>
      <td>${action}</td></tr>`;
   }).join('') || '<tr><td colspan=7 class="muted">none yet</td></tr>';
   document.getElementById('log').textContent = (s.log||[]).join('\\n');
+}
+async function addLever(){
+  const tag = document.getElementById('lever_tag').value.trim();
+  const weight = +document.getElementById('lever_weight').value || 10;
+  if(!tag) return;
+  await post('/api/levers',{tag, weight});
+  document.getElementById('lever_tag').value='';
 }
 function dxccLabel(i){
   if(i.label) return i.label;
@@ -1478,9 +1815,55 @@ async function rm(call){
   await fetch('/api/queue/'+encodeURIComponent(call),{method:'DELETE'});
   await refresh();
 }
-async function move(call, dir){
-  await post('/api/queue/move',{call:call,dir:dir});
+
+const queueBody = document.querySelector('#queue tbody');
+function clearDragOver(){
+  queueBody.querySelectorAll('tr.drag-over').forEach(r => r.classList.remove('drag-over'));
 }
+queueBody.addEventListener('dragstart', e => {
+  const handle = e.target.closest('.drag-handle');
+  const tr = handle && handle.closest('tr[data-call]');
+  if(!tr){ e.preventDefault(); return; }
+  dragCall = tr.dataset.call;
+  queueDragging = true;
+  tr.classList.add('dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData('text/plain', dragCall);
+});
+queueBody.addEventListener('dragend', () => {
+  queueDragging = false;
+  dragCall = null;
+  clearDragOver();
+  queueBody.querySelectorAll('tr.dragging').forEach(r => r.classList.remove('dragging'));
+  refresh();
+});
+queueBody.addEventListener('dragover', e => {
+  if(!dragCall) return;
+  const tr = e.target.closest('tr[data-call]');
+  if(!tr) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  clearDragOver();
+  if(tr.dataset.call !== dragCall) tr.classList.add('drag-over');
+});
+queueBody.addEventListener('dragleave', e => {
+  const tr = e.target.closest('tr[data-call]');
+  if(tr) tr.classList.remove('drag-over');
+});
+queueBody.addEventListener('drop', async e => {
+  e.preventDefault();
+  const tr = e.target.closest('tr[data-call]');
+  const call = dragCall;
+  clearDragOver();
+  queueDragging = false;
+  dragCall = null;
+  queueBody.querySelectorAll('tr.dragging').forEach(r => r.classList.remove('dragging'));
+  if(!tr || !call){ refresh(); return; }
+  const rows = [...queueBody.querySelectorAll('tr[data-call]')];
+  const toIndex = rows.indexOf(tr);
+  if(toIndex < 0 || tr.dataset.call === call){ refresh(); return; }
+  await post('/api/queue/reorder', {call, index: toIndex});
+});
 
 const helpFab = document.getElementById('help_fab');
 const helpPanel = document.getElementById('help_panel');
@@ -1692,8 +2075,18 @@ def make_handler(q: CallQueue):
                 self._json({"ok": q.add(str(data.get("call") or ""), str(data.get("note") or ""))})
             elif path == "/api/queue/move":
                 self._json({"ok": q.move(str(data.get("call") or ""), str(data.get("dir") or ""))})
+            elif path == "/api/queue/reorder":
+                self._json({"ok": q.reorder(str(data.get("call") or ""), data.get("index"))})
             elif path == "/api/queue/clear":
                 self._json({"ok": q.clear()})
+            elif path == "/api/levers":
+                try:
+                    weight = int(data.get("weight", 10))
+                except (TypeError, ValueError):
+                    weight = 10
+                self._json({"ok": q.add_lever(str(data.get("tag") or ""), weight)})
+            elif path == "/api/levers/delete":
+                self._json({"ok": q.remove_lever(str(data.get("tag") or ""))})
             elif path == "/api/arm":
                 self._json({"ok": q.arm(True)})
             elif path == "/api/disarm":
@@ -1809,6 +2202,11 @@ def self_test() -> None:
     assert q3.move("BB2BBB", "up") == "BB2BBB already at top"
     assert q3.move("AA1AAA", "down") == "moved AA1AAA down"
     assert [i.call for i in q3.queue] == ["BB2BBB", "CC3CCC", "AA1AAA"]
+    assert q3.reorder("AA1AAA", 0) == "moved AA1AAA to #1"
+    assert [i.call for i in q3.queue] == ["AA1AAA", "BB2BBB", "CC3CCC"]
+    assert q3.reorder("AA1AAA", 2) == "moved AA1AAA to #3"
+    assert [i.call for i in q3.queue] == ["BB2BBB", "CC3CCC", "AA1AAA"]
+    assert q3.reorder("AA1AAA", 2) == "AA1AAA unchanged"
     now = time.time()
     with q3.lock:
         q3.recent_cqs = [
@@ -1821,10 +2219,77 @@ def self_test() -> None:
         q3.recent_cqs[0]["t"] = now - (PRIORITY_FRESH_S + 5)
         assert q3._higher_priority_fresh_locked("AA1AAA") is None
 
+    # CQ directive levers outrank the callsign queue; higher weight wins.
+    ql = CallQueue(cq_ttl=600)
+    assert ql.add("W1QUE") == "queued W1QUE"
+    assert ql.add_lever("DX", 50) == "added lever DX=50"
+    assert ql.add_lever("POTA", 20) == "added lever POTA=20"
+    assert ql.add_lever("dx", 80) == "updated lever DX=80"
+    assert [lev.tag for lev in ql.cq_levers] == ["DX", "POTA"]
+    assert ql._lever_weight_locked("DX") == 80
+    assert ql._lever_weight_locked("POTA") == 20
+    assert ql._lever_weight_locked("") is None
+    assert ql._cq_priority_score_locked("Z2DX", "DX") > ql._cq_priority_score_locked(
+        "W1QUE", ""
+    )
+    now_l = time.time()
+    with ql.lock:
+        ql.recent_cqs = [
+            {"call": "W1QUE", "dir": "", "t": now_l},
+            {"call": "Z2DX", "dir": "DX", "t": now_l},
+            {"call": "P1OTA", "dir": "POTA", "t": now_l},
+        ]
+        assert ql._higher_priority_fresh_locked("W1QUE", "") == "Z2DX"
+        assert ql._higher_priority_fresh_locked("P1OTA", "POTA") == "Z2DX"
+        assert ql._higher_priority_fresh_locked("Z2DX", "DX") is None
+    assert ql.remove_lever("POTA") == "removed lever POTA"
+    assert [lev.tag for lev in ql.cq_levers] == ["DX"]
+
     assert CallQueue._callback_from("KF0QGN W1ABC -12", "KF0QGN") == "W1ABC"
     assert CallQueue._callback_from("KF0QGN W1ABC RRR", "KF0QGN") == "W1ABC"
     assert CallQueue._callback_from("CQ W1ABC FN42", "KF0QGN") is None
     assert CallQueue._callback_from("W1ABC KF0QGN -10", "KF0QGN") is None
+
+    # Skip with no active still drops queue head and can pick the next fresh CQ.
+    qs = CallQueue(cq_ttl=600)
+    qs.add("AA1AAA")
+    qs.add("BB2BBB")
+    qs.arm(True)
+    now = time.time()
+    with qs.lock:
+        qs.ident = "WSJT-X"
+        qs.recent_cqs = [
+            {
+                "call": "BB2BBB",
+                "snr": -6,
+                "dt": 0.1,
+                "df": 900,
+                "mode": "~",
+                "time": 123,
+                "low_confidence": False,
+                "message": "CQ BB2BBB DM79",
+                "t": now,
+            },
+        ]
+    assert qs.skip() == "skipped AA1AAA"
+    assert [i.call for i in qs.queue] == ["BB2BBB"]
+    assert qs.active == "BB2BBB"
+    assert qs.heard_reply is False
+
+    # Skip while active clears and ignores leftover DX busy.
+    qs2 = CallQueue(cq_ttl=600)
+    qs2.add("K1AAA")
+    qs2.add("K2BBB")
+    qs2.arm(True)
+    with qs2.lock:
+        qs2.active = "K1AAA"
+        qs2.status = {"tx_enabled": True, "dx_call": "K1AAA", "transmitting": False}
+    assert qs2.skip() == "skipped K1AAA"
+    assert qs2.active is None or qs2.active == "K2BBB"
+    assert "K1AAA" not in [i.call for i in qs2.queue]
+    with qs2.lock:
+        qs2.status = {"tx_enabled": True, "dx_call": "K1AAA", "transmitting": False}
+        assert qs2._busy_locked() is False
 
     with tempfile.TemporaryDirectory() as td:
         state = Path(td) / "queue.json"
@@ -1832,15 +2297,19 @@ def self_test() -> None:
         q4.add("N0CALL")
         q4.add("K1ABC", note="dx")
         q4.move("K1ABC", "up")
+        q4.add_lever("DX", 40)
         assert state.is_file()
         q5 = CallQueue(state_path=state)
         assert q5.load_state() == 2
         assert [i.call for i in q5.queue] == ["K1ABC", "N0CALL"]
         assert q5.queue[0].note == "dx"
+        assert [(lev.tag, lev.weight) for lev in q5.cq_levers] == [("DX", 40)]
         assert q5.clear() == "cleared 2"
         assert q5.queue == []
+        # clear() keeps levers; reload should still see DX lever with empty queue
         q6 = CallQueue(state_path=state)
         assert q6.load_state() == 0
+        assert [(lev.tag, lev.weight) for lev in q6.cq_levers] == [("DX", 40)]
 
     help_html = load_help_html()
     assert "<h1>" in help_html and "Callback" in help_html
@@ -1869,7 +2338,7 @@ def self_test() -> None:
 
 def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
     print(
-        "commands: add CALL | del CALL | up CALL | down CALL | clear | arm | disarm | halt | skip | tx-turns N | cq-ttl SECONDS | status | quit",
+        "commands: add CALL | del CALL | up CALL | down CALL | clear | lever TAG [WEIGHT] | unlever TAG | arm | disarm | halt | skip | tx-turns N | cq-ttl SECONDS | status | quit",
         flush=True,
     )
     while not stop.is_set():
@@ -1890,6 +2359,17 @@ def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
             print(q.move(parts[1], "down"))
         elif cmd == "clear":
             print(q.clear())
+        elif cmd == "lever" and len(parts) > 1:
+            weight = 10
+            if len(parts) > 2:
+                try:
+                    weight = int(parts[2])
+                except ValueError:
+                    print("lever weight must be integer")
+                    continue
+            print(q.add_lever(parts[1], weight))
+        elif cmd in ("unlever", "rmlever", "dellever") and len(parts) > 1:
+            print(q.remove_lever(parts[1]))
         elif cmd == "arm":
             print(q.arm(True))
         elif cmd == "disarm":

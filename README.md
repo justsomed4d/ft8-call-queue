@@ -44,18 +44,52 @@ This companion does **not** drive GridTracker's Call Roster. If the roster goes 
 
 ### Linux multicast notes
 
-- **Outgoing interfaces** lists NICs such as `wlan0`. There is often **no `lo` / loopback** row; that is normal.
+- **Outgoing interfaces** lists NICs such as `wlan0` / `enp7s0`. There is often **no `lo` / loopback** row; that is normal.
 - If the field is left empty, WSJT-X may store `UDPInterface=@Invalid()` in `~/.config/WSJT-X.ini` and **send no UDP at all** (Band Activity still fills; GridTracker and this UI stay empty).
-- On some Linux setups (observed on CachyOS), multicast published via **`wlan0` never loops back to local listeners**. Probes sent with `IP_MULTICAST_IF=lo` arrive; the same probe via `wlan0` does not. In that case picking `wlan0` will not feed GridTracker or this tool even though the ini looks correct.
-- Workaround if `lo` is missing from the UI: quit WSJT-X, set `UDPInterface=lo` in `~/.config/WSJT-X.ini`, start WSJT-X again. Or use the unicast fallback below.
+- On some Linux setups (observed on CachyOS), multicast published via a real NIC (**`enp7s0` / `wlan0`) never loops back to local listeners**. Probes sent with `IP_MULTICAST_IF=lo` arrive; the same probe via the NIC does not. Picking that NIC will not feed GridTracker or this tool even though the ini looks correct.
+- **Settings save gotcha:** `lo` is usually missing from the UI list. Opening **File → Settings** and clicking **OK** (even for an unrelated change) often clears Outgoing interfaces and writes `UDPInterface=@Invalid()` or a NIC name. Multicast then dies for local apps until you fix the ini and restart WSJT-X. Prefer the unicast fan-out below on those machines.
+- Manual `lo` workaround (fragile): quit WSJT-X, set `UDPInterface=lo` in `~/.config/WSJT-X.ini`, start WSJT-X again. Do not open Reporting and OK afterward without re-checking.
 - GridTracker2 must enable multicast receive only when WSJT-X actually publishes multicast locally (`Settings → General → Receive UDP Messages` → **Multicast?** on, IP `224.0.0.73`, port `2237`).
 
-### Fallback without multicast (recommended when local mcast loop fails)
+### Recommended on CachyOS / broken mcast loop: unicast fan-out
 
-1. WSJT-X: UDP Server `127.0.0.1`, port `2237` (Outgoing interfaces can be empty for unicast).
-2. GridTracker2 **Receive UDP**: Multicast? **off**, port `2237`.
-3. GridTracker2 **Forward UDP Messages**: Enabled → `127.0.0.1`, port `2238`.
-4. Run this tool as: `python3 queue.py --multicast '' --port 2238`.
+Use unicast so **Outgoing interfaces is unused** and Settings saves cannot kill UDP. `udp_fanout.py` owns `127.0.0.1:2237`, copies every datagram to GridTracker and this companion, and relays Reply / HaltTx / Highlight back to the real WSJT-X source port (so Reply still works — unlike GridTracker’s own UDP forward, which rewrites the source).
+
+```
+WSJT-X  →  127.0.0.1:2237  (udp_fanout.py)
+                ├─→  127.0.0.1:2238  GridTracker2
+                └─→  127.0.0.1:2239  queue.py
+         ←── Reply/HaltTx relayed from consumers
+```
+
+1. **WSJT-X → File → Settings → Reporting**
+   - **UDP Server** `127.0.0.1`, port `2237`
+   - **Accept UDP requests** on
+   - **Outgoing interfaces** can be empty (unicast)
+2. **GridTracker2 → Settings → General → Receive UDP Messages**
+   - **Multicast?** off
+   - Port `2238` (not 2237 — fan-out holds 2237)
+   - **Forward UDP Messages** off
+3. Start fan-out + queue:
+
+```bash
+./run.sh                 # background: fanout :2237 + queue :2239, UI :8765
+# or
+./fix-wsjtx-udp-lo.sh   # rewrite WSJT-X.ini for unicast (quit WSJT-X first)
+./run-fg.sh              # foreground queue only (fanout must already be up)
+```
+
+Logs: `~/.cache/ft8-call-queue/fanout.log` and `queue.log`. UI: http://127.0.0.1:8765/
+
+If GridTracker and the queue go quiet but Band Activity still fills, check that WSJT-X is still on `127.0.0.1:2237` (not multicast) and that `udp_fanout.py` is running (`ss -ulnp | grep 2237` should show python on `127.0.0.1:2237`).
+
+### Older fallback (GridTracker forward only)
+
+Works for decode display, but Reply often breaks because the companion sees GridTracker as the UDP peer:
+
+1. WSJT-X: UDP Server `127.0.0.1`, port `2237`
+2. GridTracker2 receive on `2237`, forward to `127.0.0.1:2238`
+3. `python3 queue.py --multicast '' --port 2238`
 
 GridTracker2 has no "add to queue" button and no plugin API. Clicking a callsign in the Call Roster still tells WSJT-X to call them immediately, as it always did. To feed *wanted* alerts into this tool, see `cr-alert.example.sh`.
 
@@ -63,6 +97,7 @@ GridTracker2 has no "add to queue" button and no plugin API. Clicking a callsign
 
 ```bash
 python3 queue.py --self-test          # pack/unpack check, no radio
+./run.sh                             # CachyOS path: fanout + queue (see above)
 python3 queue.py                      # multicast 224.0.0.73:2237, UI on 127.0.0.1:8765
 ```
 
