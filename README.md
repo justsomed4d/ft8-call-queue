@@ -7,9 +7,10 @@ You pick stations (from the companion's recent-CQ list, by typing a call, or opt
 Also built in:
 
 - **Callback** — if a station calls you back, pick up the exchange and stay until it is logged.
-- **Saved queue** — the queue is written to disk and restored if the companion restarts.
-- **Clear queue** — one-click / `clear` command to empty the list.
-- **Band / mode watch** — answer only on the bands / modes you actually monitor (`--bands 20m,40m`, `--modes FT8,FT4`; default: all). Applies to auto-Reply and callbacks.
+- **Per-band / per-mode queues** — one wanted list per band+mode (e.g. `20M/FT8`, `40M/FT8`, `20M/FT4`) instead of a single global queue. Only the queue for the currently tuned band+mode (plus wildcard `ANY/ANY` entries) is worked; pre-stage calls for other bands and QSY to pick them up. Big ops value on multi-band setups.
+- **Saved queue** — the queues are written to disk and restored if the companion restarts.
+- **Clear queue** — one-click / `clear` command to empty one band/mode queue or every queue.
+- **Band / mode watch** — answer only on the bands / modes you actually monitor (`--bands 20m,40m`, `--modes FT8,FT4`; default: all). Applies to auto-Reply and callbacks, in addition to per-band/mode queue matching.
 
 This is a skeleton you can run and extend. It is **not** a GridTracker plugin; GridTracker2 has no extension API. It also does **not** start a QSO unless you turn **Arm** on.
 
@@ -104,7 +105,7 @@ python3 queue.py                      # multicast 224.0.0.73:2237, UI on 127.0.0
 
 Open http://127.0.0.1:8765/ — add calls, then click **Arm**.
 
-Stdin commands: `add CALL`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `cq-ttl SECONDS`, `status`, `quit`.
+Stdin commands: `add CALL [NOTE]`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `cq-ttl SECONDS`, `status`, `quit`. Queue commands accept `--band B --mode M` (e.g. `add W1ABC --band 40m --mode FT8`, `clear --band 20m --mode FT8`); omitted band/mode uses the currently tuned radio, `--band ANY --mode ANY` targets the wildcard queue.
 
 Useful flags:
 
@@ -124,8 +125,8 @@ Useful flags:
 
 ## Web UI
 
-- **Queue** — callsigns you want answered on their next CQ/QRZ. Use **↑ / ↓** to reorder; when two queued stations are both calling, the higher entry wins (within ~45 s of their last CQ).
-- **Clear queue** — button above the queue table (confirm prompt). Also available as stdin `clear` or `POST /api/queue/clear`. Clears active tracking; does not Halt Tx by itself.
+- **Queues** — one table per band/mode key (e.g. `20M / FT8`, `40M / FT8`, `ANY / ANY` wildcard). Callsigns you want answered on their next CQ/QRZ **on that band/mode**; only the queue matching the currently tuned radio (plus `ANY / ANY`) is worked. Use **drag** (or `POST /api/queue/move` / `/api/queue/reorder`) to reorder within a queue; when two queued stations are both calling, the higher entry wins (within ~45 s of their last CQ). Add a call with optional **band / mode** fields; blank = currently tuned radio, `ANY` = wildcard. The queue matching the current band/mode is tagged **current**.
+- **Clear queue** — per-queue **Clear** button or **Clear all queues** (confirm prompt). Also available as stdin `clear [--band B --mode M]` or `POST /api/queue/clear` (`{band, mode}` clears one key; `{}` clears all). Clears active tracking; does not Halt Tx by itself.
 - **Recent CQs** — one row per callsign (deduped), with age since last CQ (`12s`, `3m 5s`, …), a **DXCC** label from `cty.dat`, and a **queue** button. **Queued stations** controls how already-queued calls appear: none, highlight row, remove queue button, or both (default).
 - **TX turns** — 1, 3, or 5 unanswered transmit periods before Halt. If WSJT-X drops Enable Tx after one call, the companion re-Replies on that station's next CQ until the budget is used.
 - **Clear CQ after** — remove a station from Recent CQs when they have not called CQ within the chosen window (2 / 5 / 10 / 30 min, or never).
@@ -138,7 +139,7 @@ When Armed and a decode is directed at your callsign (`YOURCALL DXCALL …`), th
 
 ## Saved queue
 
-The callsign list (order, notes, attempt counts) is saved after every add / remove / move / clear / timeout / log to `~/.cache/ft8-call-queue/queue.json` by default (`--state PATH` to override). On the next start the companion reloads that file and logs `restored N queued call(s)`. The saved state file (version 4) also persists the **worked-before** marks (`worked` + `worked_days`), so B4 suppression survives restarts. **Arm** is not restored — you must Arm again after a restart. Use `--no-state` to disable load and save.
+The per-band/mode queues (order, notes, attempt counts) are saved after every add / remove / move / clear / timeout / log to `~/.cache/ft8-call-queue/queue.json` by default (`--state PATH` to override). On the next start the companion reloads that file and logs `restored N queued call(s)`. The saved state file (**version 5**) stores `queues` — one group per `(band, mode)` key (`{"band": "20M", "mode": "FT8", "items": [...]}`); band/mode `ANY` is a wildcard. **Legacy version-4 state** (a single global `queue` list without band/mode) is migrated automatically into the wildcard `ANY/ANY` queue applying on every band/mode. The state file also persists the **worked-before** marks (`worked` + `worked_days`), so B4 suppression survives restarts. **Arm** is not restored — you must Arm again after a restart. Use `--no-state` to disable load and save.
 
 ## DXCC / CQ-zone labels (`cty.dat`)
 
@@ -167,12 +168,12 @@ On startup the companion also loads worked-before marks from WSJT-X's ADIF log (
 ## How it decides
 
 1. A Decode directed at your callsign (callback) takes priority: Reply if needed and stay until QSO Logged.
-2. Otherwise, a Decode whose text is CQ or QRZ and whose call is in the queue.
+2. Otherwise, a Decode whose text is CQ or QRZ and whose call is in a queue matching the currently tuned band/mode (a `BAND/MODE` key, or wildcard `ANY`), heard on that same band/mode.
 3. Armed is on, the radio is not already in a QSO with someone else, and the mode is not Fox/Hound.
-4. If another queued station **above** this one has also CQ'd within the last ~45 s, skip this decode and wait for the higher-priority station (reorder with ↑ / ↓).
+4. If another queued station **above** this one (in the same band/mode queue) has also CQ'd within the last ~45 s, skip this decode and wait for the higher-priority station (reorder by dragging).
 5. It echoes that decode back as a type-4 Reply, copying time, SNR, Δt, Δf, **mode marker**, message, and low-confidence exactly. The mode field is the Band Activity marker (`~` for FT8, `+` for FT4), not the string `FT8`.
-6. Auto Seq runs the exchange. A type-5 QSO Logged, or N unanswered **TX turns** (callbacks exempt), clears that call and waits for the next queued CQ.
-7. Queued calls are highlighted in WSJT-X's Band Activity window (type 13). The queue list is written to `--state` after every change.
+6. Auto Seq runs the exchange. A type-5 QSO Logged, or N unanswered **TX turns** (callbacks exempt), clears that call and waits for the next queued CQ. Worked-before marks are per band; a logged QSO removes the call from every queue, while a TX-turn timeout drops only that band/mode entry.
+7. Queued calls are highlighted in WSJT-X's Band Activity window (type 13). The queues are written to `--state` after every change.
 
 Control messages are sent to the source address/port of the last datagram from that WSJT-X instance, which is required by the protocol.
 
