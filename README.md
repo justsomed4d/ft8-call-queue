@@ -105,7 +105,7 @@ python3 queue.py                      # multicast 224.0.0.73:2237, UI on 127.0.0
 
 Open http://127.0.0.1:8765/ — add calls, then click **Arm**.
 
-Stdin commands: `add CALL [NOTE]`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `cq-ttl SECONDS`, `status`, `quit`. Queue commands accept `--band B --mode M` (e.g. `add W1ABC --band 40m --mode FT8`, `clear --band 20m --mode FT8`); `add` defaults omitted band/mode to the currently tuned radio (no known radio → `ANY`), `--band ANY --mode ANY` targets the wildcard queue. `clear`/`del` take **both** `--band` + `--mode` for a scoped key or **neither** for all/everywhere — a partial key is rejected, never clears/removes everything.
+Stdin commands: `add CALL [NOTE]`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `cq-ttl SECONDS`, `status`, `quit`. Queue commands accept `--band B --mode M` (e.g. `add W1ABC --band 40m --mode FT8`, `clear --band 20m --mode FT8`); `add` defaults omitted band/mode to the currently tuned radio (no known radio → `ANY`), `--band ANY --mode ANY` targets the wildcard queue. `clear`/`del` take **both** `--band` + `--mode` for a scoped key or **neither** for all/everywhere — a partial key is rejected, never clears/removes everything; `up`/`down` take both + neither or reject.
 
 Useful flags:
 

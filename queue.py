@@ -1331,8 +1331,12 @@ class CallQueue:
         direction = (direction or "").strip().lower()
         if direction not in ("up", "down"):
             return "direction must be up or down"
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "move needs both band and mode (or neither to auto-find)"
         with self.lock:
-            explicit = queue_key(band, mode) if (_norm_opt(band) is not None and _norm_opt(mode) is not None) else None
+            explicit = queue_key(band, mode) if (band is not None and mode is not None) else None
             key = self._find_key_with_locked(call, explicit)
             if key is None:
                 return f"{call} not in queue"
@@ -1357,8 +1361,12 @@ class CallQueue:
             index = int(index)
         except (TypeError, ValueError):
             return "index must be integer"
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "reorder needs both band and mode (or neither to auto-find)"
         with self.lock:
-            explicit = queue_key(band, mode) if (_norm_opt(band) is not None and _norm_opt(mode) is not None) else None
+            explicit = queue_key(band, mode) if (band is not None and mode is not None) else None
             key = self._find_key_with_locked(call, explicit)
             if key is None:
                 return f"{call} not in queue"
