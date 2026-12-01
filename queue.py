@@ -523,8 +523,9 @@ PRIORITY_FRESH_S = 45
 
 # Hunt rotation hardening: auto-advance when the active station stops calling
 # (no CQ re-call, no answer to us) or drifts away mid-CQ — i.e. no usable
-# signal from it for this long, and no QSO has started. Only applies while not
-# transmitting (FT8 is half-duplex). 0 = off.
+# signal from it for this long, and no QSO has started. Only advances while
+# not transmitting (FT8 is half-duplex); TX periods still span the silence
+# clock, and the TX-turn watchdog dominates when transmitting. 0 = off.
 DEFAULT_SILENCE_TIMEOUT_S = 90.0
 
 DEFAULT_STATE_PATH = Path.home() / ".cache" / "ft8-call-queue" / "queue.json"
@@ -1311,12 +1312,14 @@ class CallQueue:
         return "halted"
 
     def _note_active_heard_locked(self, msg: str, de: str = "") -> None:
-        """Refresh the silence watchdog when active gives a usable signal.
+        """Refresh ``active_last_heard`` when active gives a usable signal.
 
-        Signs of life (only counted while no QSO has started, i.e. not
-        ``heard_reply``): active re-calls CQ, or active directs a message at
-        us. Active transmitting to somebody *else* is NOT a sign we can work
-        it — that is exactly 'stops calling' / drifting away mid-CQ.
+        Called for every decode. Whether the refreshed clock is *applied* is
+        decided by ``_active_silence_exceeded_locked`` (advance only while
+        ``not heard_reply`` and not transmitting, etc.). Signs of life:
+        active re-calls CQ/QRZ, or active directs a message at us. Active
+        transmitting to somebody *else* is NOT a sign of life — that is
+        exactly 'stops calling' / drifting away mid-CQ.
         """
         if not self.active:
             return
@@ -1445,9 +1448,17 @@ class CallQueue:
             band = hz_to_band(self.status["dial_freq"]) if self.status.get("dial_freq") else ""
             mode_name = (self.status.get("mode") or "").upper()
             now = time.time()
+            # Never re-pick a station we just dropped (Skip / TX-timeout /
+            # silence advance): its last CQ is still fresh and lever matches
+            # score regardless of queue membership. Honour the ignore window.
+            skip_dx: Optional[str] = None
+            if self._skip_ignore_dx and now < self._skip_ignore_until:
+                skip_dx = self._skip_ignore_dx
             fresh: list[dict[str, Any]] = []
             for e in self.recent_cqs:
                 if now - float(e["t"]) > PRIORITY_FRESH_S:
+                    continue
+                if skip_dx and e["call"] == skip_dx:
                     continue
                 if not e.get("message") or not e.get("mode"):
                     continue
@@ -2829,7 +2840,7 @@ def self_test() -> None:
     sr4.check_active_silence()
     assert sr4.active == "K1AAA"
 
-    # While WE are transmitting (half-duplex) silence is not counted.
+    # While WE are transmitting (half-duplex) no auto-advance occurs.
     sr5 = _silent_queue(60.0)
     with sr5.lock:
         sr5.active = "K1AAA"
@@ -2883,6 +2894,35 @@ def self_test() -> None:
         ("127.0.0.1", 2237),
     )
     assert sr8.active is None
+
+    # KEY (review): just-dropped active must NOT be re-picked by _try_next_queued_cq.
+    # Lever-matched active not in queue + silence_timeout < PRIORITY_FRESH_S +
+    # its last CQ still fresh => previously drop->re-add->REPLY loop.
+    sr9 = CallQueue(cq_ttl=600, silence_timeout=30)  # < PRIORITY_FRESH_S
+    sr9.arm(True)
+    sr9.add_lever("POTA", 10)
+    sr9.status = {
+        "dial_freq": 14_200_000, "mode": "FT8", "special_op": 0,
+        "transmitting": False, "tx_enabled": False, "dx_call": "", "de_call": "N0CALL",
+    }
+    now9 = time.time()
+    cq9 = _fresh_cq("K1AAA", "CQ POTA K1AAA FN42", now9 - 1)
+    cq9["dir"] = "POTA"
+    with sr9.lock:
+        sr9.active = "K1AAA"
+        sr9.active_started = now9 - 60
+        sr9.active_last_heard = now9 - 60
+        sr9.heard_reply = False
+        sr9.recent_cqs = [cq9]          # fresh CQ, lever-matched
+        assert sr9._cq_priority_score_locked("K1AAA", "POTA") is not None  # lever outranks queue
+        # K1AAA intentionally NOT in sr9.queue
+    sr9.check_active_silence()
+    assert sr9.active is None, f"just-dropped active re-picked! {sr9.active}"
+    assert "K1AAA" not in [i.call for i in sr9.queue]
+    assert not any("REPLY → CQ POTA K1AAA" in line for line in sr9.log)
+    # ignore window honoured
+    with sr9.lock:
+        assert sr9._skip_ignore_dx == "K1AAA" and sr9._skip_ignore_until > time.time()
 
     # set_silence_timeout + snapshot exposure.
     st = _silent_queue(60.0)
