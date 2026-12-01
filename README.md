@@ -118,6 +118,7 @@ Useful flags:
 | `--no-state` | off | Do not load or save the queue |
 | `--bands` | off | Comma list of bands to auto-Reply on, e.g. `20m,40m` (default: all) |
 | `--modes` | off | Comma list of modes to auto-Reply on, e.g. `FT8,FT4` (default: all) |
+| `--adif` | auto | WSJT-X ADIF log file(s) for worked-before (`--adif PATH` or auto-detect) |
 | `--multicast` | `224.0.0.73` | Multicast group; use `''` for unicast |
 | `--http` | `127.0.0.1:8765` | Web UI bind |
 
@@ -137,7 +138,7 @@ When Armed and a decode is directed at your callsign (`YOURCALL DXCALL …`), th
 
 ## Saved queue
 
-The callsign list (order, notes, attempt counts) is saved after every add / remove / move / clear / timeout / log to `~/.cache/ft8-call-queue/queue.json` by default (`--state PATH` to override). On the next start the companion reloads that file and logs `restored N queued call(s)`. The saved state file (version 3) also persists the **worked-before** set, so "already worked today" suppression survives restarts. **Arm** is not restored — you must Arm again after a restart. Use `--no-state` to disable load and save.
+The callsign list (order, notes, attempt counts) is saved after every add / remove / move / clear / timeout / log to `~/.cache/ft8-call-queue/queue.json` by default (`--state PATH` to override). On the next start the companion reloads that file and logs `restored N queued call(s)`. The saved state file (version 4) also persists the **worked-before** marks (`worked` + `worked_days`), so B4 suppression survives restarts. **Arm** is not restored — you must Arm again after a restart. Use `--no-state` to disable load and save.
 
 ## DXCC / CQ-zone labels (`cty.dat`)
 
@@ -154,6 +155,14 @@ When a type-5 QSO Logged arrives while the companion is running, that callsign i
 - skipped for auto-Reply unless you pass `--call-b4`
 
 Only QSOs seen via UDP while this process is up are tracked — it does not read today's ADIF for earlier contacts.
+
+### Worked-before from ADIF (`--adif`)
+
+On startup the companion also loads worked-before marks from WSJT-X's ADIF log (`--adif PATH`, default: auto-detect `*.adif` in `~/.local/share/WSJT-X`, `/usr/share/wsjtx`, `/usr/local/share/wsjtx`, `~/.WSJT-X`). ADIF records are `<TAG:LEN>VALUE` fields ended by `<EOR>`, e.g. `<call:6>WB5CXJ <band:3>20m <mode:3>FT8 <qso_date:8>20200902<EOR>`.
+
+- A QSO is marked **worked once per UTC day, per band** — mark key is `(callsign, band, YYYY-MM-DD)`, deduped across ADIF files and runtime logs.
+- ADIF marks use the record's QSO date; runtime marks (type-5) use the current UTC day.
+- These marks feed the same `--call-b4` worked-before suppression as runtime logs, so B4 history survives restarts.
 
 ## How it decides
 

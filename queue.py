@@ -83,6 +83,76 @@ def normalize_mode(mode: Optional[str]) -> str:
     key = (mode or "").strip().upper()
     return MODE_MARKERS.get(key, key)
 
+
+def normalize_band(band: Optional[str]) -> str:
+    """Canonical band label for ADIF / status values, e.g. '20m' -> '20M'."""
+    b = (band or "").strip().upper()
+    if not b:
+        return ""
+    if b[-1].isdigit():
+        # Bare number (e.g. '14') -> append band letter form for consistency.
+        return b
+    return b
+
+
+ADIF_FIELD_RE = re.compile(
+    r"<(?P<tag>[A-Za-z][A-Za-z0-9 _-]*?)(?::(?P<len>\d+))?>[^<]*",
+    re.IGNORECASE,
+)
+ADIF_RECORD_SPLIT_RE = re.compile(r"<\s*EOR\s*>", re.IGNORECASE)
+
+
+def _adif_tag_key(tag: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", tag.upper())
+
+
+def parse_adif_records(text: str) -> list[dict[str, str]]:
+    """Parse ADIF text into a list of field dicts (one per <EOR> record)."""
+    out: list[dict[str, str]] = []
+    for chunk in ADIF_RECORD_SPLIT_RE.split(text):
+        fields: dict[str, str] = {}
+        for m in ADIF_FIELD_RE.finditer(chunk):
+            key = _adif_tag_key(m.group("tag"))
+            value = m.group(0)[m.group(0).index(">") + 1 :]
+            ln = m.group("len")
+            if ln:
+                try:
+                    value = value[: int(ln)]
+                except ValueError:
+                    pass
+            fields[key] = value.strip()
+        if fields:
+            out.append(fields)
+    return out
+
+
+def resolve_adif_paths(explicit: Optional[str] = None) -> list[Path]:
+    """Locate WSJT-X ADIF log file(s): --adif PATH, or scan known WSJT-X dirs."""
+    paths: list[Path] = []
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_dir():
+            paths.extend(sorted(p.glob("*.adif"), key=lambda x: x.stat().st_mtime, reverse=True))
+        elif p.is_file():
+            paths.append(p)
+    else:
+        for d in (
+            Path.home() / ".local" / "share" / "WSJT-X",
+            Path("/usr/share/wsjtx"),
+            Path("/usr/local/share/wsjtx"),
+            Path.home() / ".WSJT-X",
+        ):
+            if d.is_dir():
+                paths.extend(sorted(d.glob("*.adif"), key=lambda x: x.stat().st_mtime, reverse=True))
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        if str(p) in seen:
+            continue
+        seen.add(str(p))
+        out.append(p)
+    return out
+
 CALL_RE = re.compile(
     r"^[A-Z0-9]{1,3}[0-9][A-Z0-9]{0,4}(?:/[A-Z0-9]+){0,2}$",
     re.IGNORECASE,
@@ -651,6 +721,8 @@ class CallQueue:
         self.cty = cty
         self.state_path = Path(state_path) if state_path else None
         self.worked: set[tuple[str, str, str]] = set()  # (call, band, mode)
+        # (call, band, YYYY-MM-DD) marks already applied — a QSO counts once per day, per band.
+        self.worked_days: set[tuple[str, str, str]] = set()
         # Band / mode watch for auto-Reply (None = answer on any band / mode).
         self.watch_bands: Optional[frozenset[str]] = None
         self.watch_modes: Optional[frozenset[str]] = None
@@ -696,7 +768,7 @@ class CallQueue:
         if not self.state_path:
             return
         data = {
-            "version": 3,
+            "version": 4,
             "queue": [
                 {
                     "call": i.call,
@@ -710,6 +782,7 @@ class CallQueue:
                 {"tag": lev.tag, "weight": lev.weight} for lev in self.cq_levers
             ],
             "worked": [list(k) for k in sorted(self.worked)],
+            "worked_days": [list(k) for k in sorted(self.worked_days)],
         }
         path = self.state_path
         try:
@@ -781,6 +854,7 @@ class CallQueue:
                 )
         levers = self._parse_levers(data.get("cq_levers"))
         loaded_worked: Optional[set[tuple[str, str, str]]] = None
+        loaded_worked_days: Optional[set[tuple[str, str, str]]] = None
         if isinstance(data.get("worked"), list):
             loaded_worked = set()
             for row in data.get("worked"):
@@ -790,11 +864,21 @@ class CallQueue:
                 if not call:
                     continue
                 loaded_worked.add((call, str(row[1] or ""), str(row[2] or "")))
+        if isinstance(data.get("worked_days"), list):
+            loaded_worked_days = set()
+            for row in data.get("worked_days"):
+                if not isinstance(row, (list, tuple)) or len(row) < 3:
+                    continue
+                key = (str(row[0] or "").strip().upper(), str(row[1] or "").strip().upper(), str(row[2] or ""))
+                if key[0]:
+                    loaded_worked_days.add(key)
         with self.lock:
             self.queue = restored
             self.cq_levers = levers
             if loaded_worked is not None:
                 self.worked = loaded_worked
+            if loaded_worked_days is not None:
+                self.worked_days = loaded_worked_days
             n = len(self.queue)
             n_lev = len(self.cq_levers)
         if n:
@@ -805,6 +889,29 @@ class CallQueue:
                 + ", ".join(f"{lev.tag}={lev.weight}" for lev in levers)
             )
         return n
+
+    def load_adif(self, path: Path) -> int:
+        """Load worked-before QSOs from an ADIF file; mark new (call, band, day) entries."""
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            self.event(f"adif load failed ({path}): {exc}")
+            return 0
+        added = 0
+        for rec in parse_adif_records(text):
+            call = (rec.get("CALL") or "").strip().upper()
+            band = normalize_band(rec.get("BAND"))
+            mode = normalize_mode(rec.get("MODE"))
+            qdate = (rec.get("QSODATE") or "").strip()
+            day = (
+                f"{qdate[0:4]}-{qdate[4:6]}-{qdate[6:8]}"
+                if len(qdate) >= 8
+                else time.strftime("%Y-%m-%d", time.gmtime())
+            )
+            if self.mark_worked(call, band, mode, day):
+                added += 1
+        self.event(f"adif {path}: {added} new worked-before mark(s)")
+        return added
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -1199,6 +1306,25 @@ class CallQueue:
             return True
         return False
 
+    def mark_worked(self, call: str, band: str, mode: str, day: Optional[str] = None) -> bool:
+        """Mark a QSO worked — once per UTC day, per band. Returns True if newly marked."""
+        call_u = (call or "").strip().upper()
+        band_u = (band or "").strip().upper()
+        if not call_u or not band_u:
+            return False
+        day_u = (day or time.strftime("%Y-%m-%d", time.gmtime()))
+        key = (call_u, band_u, day_u)
+        if key in self.worked_days:
+            return False
+        self.worked_days.add(key)
+        self.worked.add((call_u, band_u, (mode or "").strip().upper()))
+        return True
+
+    def _was_worked_today(self, call: str, band: str, mode: str = "") -> bool:
+        """True if this callsign was worked once already today (per band)."""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        return ((call or "").strip().upper(), (band or "").strip().upper(), today) in self.worked_days
+
     def _try_next_queued_cq(self) -> None:
         """Reply to the highest-priority fresh CQ (lever or queue), if any."""
         snap: Optional[DecodeSnap] = None
@@ -1233,7 +1359,7 @@ class CallQueue:
             for e in fresh:
                 target = e["call"]
                 if self.skip_b4 and (
-                    target in self.logged_today or (target, band, mode_name) in self.worked
+                    target in self.logged_today or self._was_worked_today(target, band, mode_name)
                 ):
                     continue
                 sc = self._cq_priority_score_locked(target, e.get("dir") or "")
@@ -1330,7 +1456,7 @@ class CallQueue:
         with self.lock:
             band = hz_to_band(self.status["dial_freq"]) if self.status.get("dial_freq") else ""
             mode = (self.status.get("mode") or qso.get("mode") or "").upper()
-            self.worked.add((call, band, mode))
+            self.mark_worked(call, band, mode)
             self._mark_logged_locked(call)
             self.event(f"logged {call}  {qso.get('report_sent','')}/{qso.get('report_rcvd','')}  {band}")
             if self.active and self.active == call:
@@ -2459,16 +2585,37 @@ def self_test() -> None:
     qh_off._try_next_queued_cq()
     assert qh_off.active is None
 
-    # Worked-before persists across restarts.
+    # Worked-before persists across restarts (state v4: worked + worked_days).
     with tempfile.TemporaryDirectory() as td2:
         st2 = Path(td2) / "queue.json"
         q7 = CallQueue(state_path=st2, skip_b4=False)
-        q7.arm(True)
-        q7.worked.add(("W1ABC", "20m", "FT8"))
+        assert q7.mark_worked("W1ABC", "20m", "FT8") is True
+        assert q7.mark_worked("W1ABC", "20m", "FT8") is False  # once per day, per band
+        assert q7.mark_worked("W1ABC", "40m", "FT8") is True
         q7._save_locked()
         q8 = CallQueue(state_path=st2, skip_b4=False)
         assert q8.load_state() == 0
-        assert ("W1ABC", "20m", "FT8") in q8.worked
+        assert ("W1ABC", "20M", "FT8") in q8.worked
+        assert ("W1ABC", "20M", time.strftime("%Y-%m-%d", time.gmtime())) in q8.worked_days
+        assert ("W1ABC", "40M", "FT8") in q8.worked
+
+    # ADIF parsing + load: records are <TAG:LEN>VALUE pairs ended by <EOR>.
+    adif_text = "<call:6>WB5CXJ <band:3>20m <mode:3>FT8 <qso_date:8>20200902<EOR>"
+    adif_recs = parse_adif_records(adif_text)
+    assert len(adif_recs) == 1
+    assert adif_recs[0]["CALL"] == "WB5CXJ"
+    assert adif_recs[0]["BAND"] == "20m"
+    assert adif_recs[0]["MODE"] == "FT8"
+    assert adif_recs[0]["QSODATE"] == "20200902"
+    qa = CallQueue(cq_ttl=600)
+    assert qa.mark_worked("WB5CXJ", "20m", "FT8", "2020-09-02") is True
+    assert qa.mark_worked("WB5CXJ", "20m", "FT8", "2020-09-02") is False
+    with tempfile.TemporaryDirectory() as td3:
+        adif_file = Path(td3) / "test.adif"
+        adif_file.write_text(adif_text, encoding="utf-8")
+        q9 = CallQueue(cq_ttl=600)
+        assert q9.load_adif(adif_file) == 1
+        assert ("WB5CXJ", "20M", "FT8") in q9.worked
 
     print("self-test ok")
 
@@ -2570,6 +2717,11 @@ def main() -> int:
         help="path to Big CTY cty.dat (default: ~/.local/share/WSJT-X/cty.dat or /usr/share/wsjtx/cty.dat)",
     )
     p.add_argument(
+        "--adif",
+        default="",
+        help="path to WSJT-X ADIF log file (default: auto-detect in known WSJT-X data dirs)",
+    )
+    p.add_argument(
         "--state",
         default=str(DEFAULT_STATE_PATH),
         help=f"queue save file (default {DEFAULT_STATE_PATH})",
@@ -2598,6 +2750,11 @@ def main() -> int:
         modes=set(m for m in args.modes.split(",") if m and m.strip()) or None,
     )
     q.load_state()
+    adif_paths = resolve_adif_paths(args.adif)
+    adif_added = 0
+    for adif_path in adif_paths:
+        adif_added += q.load_adif(adif_path)
+    q.event(f"adif: {adif_added} new worked-before mark(s) from {len(adif_paths)} file(s)")
     sock = open_socket(args.bind, args.port, multicast)
     stop = threading.Event()
 

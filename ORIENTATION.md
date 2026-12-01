@@ -19,12 +19,13 @@ queued and heard calling CQ / QRZ.
 - Auto-Reply (type 4) when a queued station is decoded calling CQ/QRZ; levers for CQ directives (DX, POTA, …) with weights that outrank the callsign queue.
 - Callback mode: station calls us → pick up and stay until QSO Logged (TX-turn timeout exempt).
 - TX-turn watchdog (1/3/5) → Halt Tx; Skip current; Halt Tx + disarm.
-- Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 3) since the 2026-11-30 session added cross-restart persistence; `--call-b4` allows re-calling today.
-- **Band / mode watch (added 2026-11-30):** `--bands FT8-like-list` (e.g. `20m,40m`) and `--modes FT8,FT4` gate auto-Reply and callbacks; default = all.
+- Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 4: `worked` + `worked_days`) — cross-restart persistence added 2026-11-30; **ADIF load added 2026-12-01** with once-per-UTC-day-per-band dedupe via `worked_days` key `(call, band, YYYY-MM-DD)`; `--call-b4` allows re-calling today.
+- **Band / mode watch (added 2026-11-30):** `--bands` (e.g. `20m,40m`) and `--modes` (e.g. `FT8,FT4`) gate auto-Reply and callbacks; default = all.
+- **ADIF worked-before (added 2026-12-01):** `--adif PATH` or auto-detect `*.adif`; `mark_worked()` enforces once-per-UTC-day-per-band; `parse_adif_records()` splits on `<EOR>`, fields `<TAG:LEN>VALUE`.
 
 ## Architecture
 
-- `queue.py` (~2500 lines, stdlib only) — protocol + state machine + HTTP UI + stdin loop.
+- `queue.py` (~2760 lines, stdlib only) — protocol + state machine + HTTP UI + stdin loop.
 - `udp_fanout.py` — unicast fan-out for Linux/CachyOS multicast-loopback-broken setups; WSJT-X → 127.0.0.1:2237 → consumers :2238 (GridTracker) + :2239 (queue); Replies relayed back to WSJT-X source.
 - `run.sh` / `run-fg.sh` / `fix-wsjtx-udp-lo.sh` / `cr-alert.example.sh` — launch helpers and GridTracker alert hook example.
 - `README.md` — user docs; also rendered into the Web UI help panel via `readme_to_help_html()`.
@@ -50,6 +51,7 @@ queued and heard calling CQ / QRZ.
 - Callback detection: `DIRECTED_RE` on message `TOCALL FROMCALL ...`; callback if tocall == WSJT-X de_call and fromcall != de (i.e., they're calling us).
 - Web UI: ThreadingHTTPServer on `--http` (default 127.0.0.1:8765); endpoints under `/api/...`; README rendered to HTML for help panel.
 - Stdin commands: add/del/rm/remove/up/down/clear/lever/unlever/arm/disarm/halt/skip/tx-turns/cq-ttl/status/quit.
+- Worked-before day-dedupe: `mark_worked(call, band, mode, day)` keys on `(CALL, BAND, YYYY-MM-DD)` stored in `worked_days`; runtime (type-5) marks use current UTC day, ADIF marks use the record's QSO date. B4 check uses `_was_worked_today()`.
 
 ### Operational gotchas (CachyOS / Linux)
 
@@ -59,14 +61,14 @@ queued and heard calling CQ / QRZ.
 
 ### Testing
 
-- `python3 queue.py --self-test` — pack/unpack checks, queue logic, levers, callbacks, skip, state persistence, watch, worked set. Must pass before any protocol change is accepted.
+- `python3 queue.py --self-test` — pack/unpack checks, queue logic, levers, callbacks, skip, state persistence, watch, worked set, ADIF parsing/loading. Must pass before any protocol change is accepted.
 - `python3 -m py_compile queue.py udp_fanout.py`.
 
 ## Roadmap / known gaps (expansion ideas)
 
 1. Per-band queues / band-scoped hunting (e.g. one queue per band).
-2. ADIF worked-before import from WSJT-X log dir (`--adif PATH`).
+2. ~~ADIF worked-before import from WSJT-X log dir (`--adif PATH`).~~ — **DONE (2026-12-01)**.
 3. FreeText (type 9) and REPLAY (type 7) handling.
 4. Wanted-list management UI beyond GridTracker alerts.
 5. SNR / confidence thresholds for auto-Reply; hunt rotation heuristics.
-6. Band / mode watch — **DONE (2026-11-30)**: `--bands`, `--modes`; persisted worked set (state v3).
+6. ~~Band / mode watch — **DONE (2026-11-30)**: `--bands`, `--modes`; persisted worked set (state v4).~~
