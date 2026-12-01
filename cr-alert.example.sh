@@ -34,6 +34,9 @@ for call, sta in data.items():
         "call": call,
         "note": note,
         "calling": calling,
+        # Per-band / per-mode queue routing; empty -> queue on current radio.
+        "band": str(sta.get("band") or ""),
+        "mode": str(sta.get("mode") or ""),
         "enqueue": ENQUEUE,
     }).encode()
     try:

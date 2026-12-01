@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import html as html_lib
 import json
+import math
 import re
 import socket
 import struct
@@ -25,7 +26,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 README_PATH = Path(__file__).resolve().with_name("README.md")
 
@@ -78,21 +79,76 @@ SPECIAL_OP = {
 }
 
 
-def normalize_mode(mode: Optional[str]) -> str:
-    """Canonical mode name for a Band Activity marker ('~') or a name ('FT8')."""
-    key = (mode or "").strip().upper()
+def normalize_mode(mode: Any) -> str:
+    """Canonical mode name for a Band Activity marker ('~') or a name ('FT8').
+
+    Non-string inputs are coerced (empty/None -> ''). Unknown non-empty
+    modes pass through uppercased (only known markers are remapped).
+    """
+    key = str(mode or "").strip().upper()
     return MODE_MARKERS.get(key, key)
 
 
-def normalize_band(band: Optional[str]) -> str:
-    """Canonical band label for ADIF / status values, e.g. '20m' -> '20M'."""
-    b = (band or "").strip().upper()
+def normalize_band(band: Any) -> str:
+    """Canonical band label for ADIF / status values, e.g. '20m' -> '20M'.
+
+    Non-string inputs are coerced; empty/None -> ''.
+    """
+    b = str(band or "").strip().upper()
     if not b:
         return ""
     if b[-1].isdigit():
         # Bare number (e.g. '14') -> append band letter form for consistency.
         return b
     return b
+
+
+# ---------------------------------------------------------------------------
+# Per-band / per-mode queue keys
+# ---------------------------------------------------------------------------
+
+# Wildcard key component: queue applies on any band / mode. Also the bucket
+# used for legacy (v4) migrated items and for calls added with no known
+# current band / mode.
+ANY_KEY = "ANY"
+
+# Queue key = (band, mode), canonicalized uppercase. e.g. ("20M", "FT8").
+QueueKey = tuple[str, str]
+
+
+def canon_band_key(band: Any) -> str:
+    """Canonical band component for a queue key; empty/None -> ANY_KEY."""
+    b = normalize_band(band)
+    return b if b else ANY_KEY
+
+
+def canon_mode_key(mode: Any) -> str:
+    """Canonical mode component for a queue key.
+
+    Empty/None -> ANY_KEY. Unknown non-empty modes pass through uppercased
+    (only known Band-Activity markers are remapped, e.g. '~'->FT8, '+'->FT4).
+    """
+    m = normalize_mode(mode)
+    return m if m else ANY_KEY
+
+
+def queue_key(band: Any, mode: Any) -> QueueKey:
+    return (canon_band_key(band), canon_mode_key(mode))
+
+
+def key_str(key: QueueKey) -> str:
+    """Stable string form of a queue key, e.g. '20M/FT8'."""
+    return f"{key[0]}/{key[1]}"
+
+
+def key_matches(key: QueueKey, current: QueueKey) -> bool:
+    """True if a stored queue key applies on the current band/mode."""
+    return _component_match(key[0], current[0]) and _component_match(key[1], current[1])
+
+
+def _component_match(key_part: str, current_part: str) -> bool:
+    """A key component matches if equal, key is wildcard, or current unknown."""
+    return current_part == ANY_KEY or key_part == ANY_KEY or key_part == current_part
 
 
 ADIF_FIELD_RE = re.compile(
@@ -520,6 +576,13 @@ QUEUED_CQ_STYLES = ("none", "highlight", "hide_btn", "both")
 # A higher entry only blocks lower ones if it CQ'd within this window.
 PRIORITY_FRESH_S = 45
 
+# Hunt rotation hardening: auto-advance when the active station stops calling
+# (no CQ re-call, no answer to us) or drifts away mid-CQ — i.e. no usable
+# signal from it for this long, and no QSO has started. Only advances while
+# not transmitting (FT8 is half-duplex); TX periods still span the silence
+# clock, and the TX-turn watchdog dominates when transmitting. 0 = off.
+DEFAULT_SILENCE_TIMEOUT_S = 90.0
+
 DEFAULT_STATE_PATH = Path.home() / ".cache" / "ft8-call-queue" / "queue.json"
 
 
@@ -709,12 +772,22 @@ class CallQueue:
         state_path: Optional[Path] = None,
         bands: Optional[set[str]] = None,
         modes: Optional[set[str]] = None,
+        silence_timeout: float = DEFAULT_SILENCE_TIMEOUT_S,
     ):
         self.lock = threading.Lock()
-        self.queue: list[QueueItem] = []
+        # Per-band / per-mode queues: key (BAND, MODE) -> ordered wanted list.
+        # key (ANY_KEY, ANY_KEY) applies on every band/mode (legacy / unknown).
+        self.queues: dict[QueueKey, list[QueueItem]] = {}
         self.armed = False
         # Unanswered TX periods before Halt (UI offers 1 / 3 / 5).
         self.timeout_cycles = max(1, int(timeout_cycles))
+        # Seconds of hearing nothing from the active station (no CQ re-call, no
+        # answer to us) before auto-advancing to the next queued CQ; 0 = off.
+        try:
+            st = float(silence_timeout)
+        except (TypeError, ValueError):
+            st = DEFAULT_SILENCE_TIMEOUT_S
+        self.silence_timeout = max(0.0, st) if math.isfinite(st) else DEFAULT_SILENCE_TIMEOUT_S
         self.skip_b4 = skip_b4
         self.cq_ttl = max(0, int(cq_ttl))  # seconds; 0 = never expire
         self.queued_cq_style = "both"  # none | highlight | hide_btn | both
@@ -743,7 +816,12 @@ class CallQueue:
         self.peer: Optional[tuple[str, int]] = None
         self.sock: Optional[socket.socket] = None
         self.active: Optional[str] = None
+        # (band, mode) key of the queue the active station was taken from.
+        self.active_key: Optional[QueueKey] = None
         self.active_started: float = 0.0
+        # Wall-clock time active station last gave a usable signal (CQ re-call,
+        # or a message directed at us) — see _note_active_heard_locked().
+        self.active_last_heard: float = 0.0
         self.cycles_on_active = 0
         self.heard_reply = False
         # After Skip/timeout Halt, WSJT-X often still reports the old DX + Enable Tx
@@ -772,15 +850,25 @@ class CallQueue:
         if not self.state_path:
             return
         data = {
-            "version": 4,
-            "queue": [
+            "version": 5,
+            # Per-band / per-mode queues: keyed (BAND, MODE), 'ANY' = wildcard.
+            "queues": [
                 {
-                    "call": i.call,
-                    "note": i.note,
-                    "attempts": i.attempts,
-                    "added": i.added,
+                    "band": key[0],
+                    "mode": key[1],
+                    "key": key_str(key),
+                    "items": [
+                        {
+                            "call": i.call,
+                            "note": i.note,
+                            "attempts": i.attempts,
+                            "added": i.added,
+                        }
+                        for i in items
+                    ],
                 }
-                for i in self.queue
+                for key, items in sorted(self.queues.items())
+                if items
             ],
             "cq_levers": [
                 {"tag": lev.tag, "weight": lev.weight} for lev in self.cq_levers
@@ -829,33 +917,71 @@ class CallQueue:
             return 0
         if not isinstance(data, dict):
             return 0
-        items = data.get("queue")
-        restored: list[QueueItem] = []
-        seen: set[str] = set()
-        if isinstance(items, list):
-            for raw in items:
-                if not isinstance(raw, dict):
-                    continue
-                call = str(raw.get("call") or "").strip().upper()
-                if not call or call in seen:
-                    continue
-                seen.add(call)
-                try:
-                    added = float(raw.get("added") or time.time())
-                except (TypeError, ValueError):
-                    added = time.time()
-                try:
-                    attempts = int(raw.get("attempts") or 0)
-                except (TypeError, ValueError):
-                    attempts = 0
-                restored.append(
-                    QueueItem(
-                        call=call,
-                        note=str(raw.get("note") or ""),
-                        attempts=max(0, attempts),
-                        added=added,
-                    )
+        restored: dict[QueueKey, list[QueueItem]] = {}
+
+        def _restore_item(raw: Any, key: QueueKey, seen_keys: set[tuple[str, str]]) -> None:
+            if not isinstance(raw, dict):
+                return
+            call = str(raw.get("call") or "").strip().upper()
+            if not call or (key, call) in seen_keys:
+                return
+            seen_keys.add((key, call))
+            try:
+                added = float(raw.get("added") or time.time())
+            except (TypeError, ValueError):
+                added = time.time()
+            try:
+                attempts = int(raw.get("attempts") or 0)
+            except (TypeError, ValueError):
+                attempts = 0
+            restored.setdefault(key, []).append(
+                QueueItem(
+                    call=call,
+                    note=str(raw.get("note") or ""),
+                    attempts=max(0, attempts),
+                    added=added,
                 )
+            )
+
+        seen_keys: set[tuple[str, str]] = set()
+        raw_version = data.get("version", 4)
+        try:
+            version = int(raw_version)
+        except (TypeError, ValueError):
+            try:
+                version = int(float(raw_version))
+            except (TypeError, ValueError):
+                version = 4
+        groups = data.get("queues")
+        if isinstance(groups, list):
+            # v5+: one group per (band, mode) key.
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                key = queue_key(group.get("band"), group.get("mode"))
+                items = group.get("items")
+                if not isinstance(items, list):
+                    continue
+                for raw in items:
+                    _restore_item(raw, key, seen_keys)
+        elif isinstance(groups, dict):
+            # v5 variant: {key_str: items}
+            for key_s, items in groups.items():
+                band, _, mode = str(key_s).partition("/")
+                key = queue_key(band, mode)
+                if isinstance(items, list):
+                    for raw in items:
+                        _restore_item(raw, key, seen_keys)
+        if not restored:
+            # Legacy v4 (and earlier): single global list without band/mode
+            # (also accepted if 'queues' is absent/empty). Migrate into the
+            # wildcard (ANY, ANY) queue applying everywhere. `version` unused.
+            _ = version
+            legacy = data.get("queue")
+            if isinstance(legacy, list):
+                key = (ANY_KEY, ANY_KEY)
+                for raw in legacy:
+                    _restore_item(raw, key, seen_keys)
         levers = self._parse_levers(data.get("cq_levers"))
         loaded_worked: Optional[set[tuple[str, str, str]]] = None
         loaded_worked_days: Optional[set[tuple[str, str, str]]] = None
@@ -877,13 +1003,13 @@ class CallQueue:
                 if key[0]:
                     loaded_worked_days.add(key)
         with self.lock:
-            self.queue = restored
+            self.queues = {k: v for k, v in restored.items() if v}
             self.cq_levers = levers
             if loaded_worked is not None:
                 self.worked = loaded_worked
             if loaded_worked_days is not None:
                 self.worked_days = loaded_worked_days
-            n = len(self.queue)
+            n = sum(len(v) for v in self.queues.values())
             n_lev = len(self.cq_levers)
         if n:
             self.event(f"restored {n} queued call(s) from {self.state_path}")
@@ -922,7 +1048,8 @@ class CallQueue:
             self._prune_cqs_locked()
             now = time.time()
             st = dict(self.status)
-            queued_calls = {i.call for i in self.queue}
+            cur_key = self._current_key_locked()
+            queued_calls = self._queued_calls_locked(cur_key)
             cqs = []
             for e in self.recent_cqs:
                 row = dict(e)
@@ -950,6 +1077,8 @@ class CallQueue:
                 "active": self.active,
                 "cycles_on_active": self.cycles_on_active,
                 "timeout_cycles": self.timeout_cycles,
+                "silence_timeout": self.silence_timeout,
+                "active_last_heard": self.active_last_heard,
                 "cq_ttl": self.cq_ttl,
                 "queued_cq_style": self.queued_cq_style,
                 "heard_reply": self.heard_reply,
@@ -960,10 +1089,25 @@ class CallQueue:
                 "cq_levers": [
                     {"tag": lev.tag, "weight": lev.weight} for lev in self.cq_levers
                 ],
-                "queue": [
-                    {"call": i.call, "note": i.note, "attempts": i.attempts, "added": i.added}
-                    for i in self.queue
+                # Per-band / per-mode queues. key = 'BAND/MODE'; ANY = wildcard.
+                "queues": [
+                    {
+                        "band": key[0],
+                        "mode": key[1],
+                        "key": key_str(key),
+                        "items": [
+                            {"call": i.call, "note": i.note, "attempts": i.attempts, "added": i.added}
+                            for i in items
+                        ],
+                    }
+                    for key, items in sorted(self.queues.items())
+                    if items
                 ],
+                "current_key": key_str(cur_key),
+                "current_band": cur_key[0],
+                "current_mode": cur_key[1],
+                "active_key": key_str(self.active_key) if self.active_key else None,
+                "any_key": ANY_KEY,
                 # newest last-heard first
                 "recent_cqs": list(reversed(cqs[-80:])),
                 "log": list(self.log[-40:]),
@@ -984,6 +1128,23 @@ class CallQueue:
             self.timeout_cycles = max(1, int(n))
             self.event(f"TX turns set to {self.timeout_cycles}")
         return f"timeout_cycles={self.timeout_cycles}"
+
+    def set_silence_timeout(self, seconds: float) -> str:
+        """Seconds of hearing nothing from active before auto-advancing; 0 = off."""
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return "silence timeout needs a number of seconds (0 = off)"
+        if not math.isfinite(seconds):
+            return "silence timeout needs a finite number of seconds (0 = off)"
+        seconds = max(0.0, seconds)
+        with self.lock:
+            self.silence_timeout = seconds
+            if seconds > 0:
+                self.event(f"silence timeout {seconds:g}s (auto-advance when active stops calling / drifts away)")
+            else:
+                self.event("silence timeout off (no auto-advance on silence)")
+        return f"silence_timeout={seconds:g}"
 
     def set_queued_cq_style(self, style: str) -> str:
         style = (style or "").strip().lower()
@@ -1020,6 +1181,92 @@ class CallQueue:
         self.recent_cqs.append(entry)
         self._prune_cqs_locked()
 
+    # --- Per-band / per-mode queue keys -----------------------------------
+
+    def _current_key_locked(self) -> QueueKey:
+        return (self._current_band_locked(), self._current_mode_locked())
+
+    def _current_band_locked(self) -> str:
+        dial = self.status.get("dial_freq")
+        if dial:
+            name = hz_to_band(dial)
+            # hz_to_band returns '20m'…'2m' in-band, else '<mhz> MHz'.
+            if not name.lower().endswith("mhz"):
+                return canon_band_key(name)
+        return ANY_KEY
+
+    def _current_mode_locked(self) -> str:
+        return canon_mode_key(self.status.get("mode") or "")
+
+    def _resolve_key_locked(self, band: Optional[str], mode: Optional[str]) -> QueueKey:
+        """Explicit key components win; missing/empty ones fall back to current radio."""
+        cur = self._current_key_locked()
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        b = cur[0] if band is None else canon_band_key(band)
+        m = cur[1] if mode is None else canon_mode_key(mode)
+        return (b, m)
+
+    def _matching_keys_locked(self, cur: QueueKey) -> list[QueueKey]:
+        """Queued keys that apply on the current band/mode, ordered."""
+        keys = [k for k in self.queues if key_matches(k, cur) and self.queues[k]]
+        # Exact band+mode first, then partial wildcards, then (ANY, ANY).
+        keys.sort(key=lambda k: (
+            0 if k == cur else (1 if k != (ANY_KEY, ANY_KEY) else 2),
+            k,
+        ))
+        return keys
+
+    def _queued_calls_locked(self, cur: QueueKey) -> set[str]:
+        out: set[str] = set()
+        for k in self._matching_keys_locked(cur):
+            out.update(i.call for i in self.queues[k])
+        return out
+
+    def _queued_for_current_locked(self, call: str, cur: Optional[QueueKey] = None) -> bool:
+        call_u = (call or "").strip().upper()
+        return call_u in self._queued_calls_locked(cur or self._current_key_locked())
+
+    def _cq_on_current_locked(self, e: dict[str, Any], cur: QueueKey) -> bool:
+        """True if a recent-CQ entry was heard on the current band/mode."""
+        kband = canon_band_key(e.get("band"))
+        kmode = canon_mode_key(e.get("mode_key") or e.get("mode"))
+        return _component_match(kband, cur[0]) and _component_match(kmode, cur[1])
+
+    def _find_key_with_locked(self, call: str, key: Optional[QueueKey]) -> Optional[QueueKey]:
+        """Key containing call; explicit key honored, else search all queues."""
+        call_u = (call or "").strip().upper()
+        if key is not None:
+            return key if any(i.call == call_u for i in self.queues.get(key, [])) else None
+        for k in self._matching_keys_locked(self._current_key_locked()):
+            if any(i.call == call_u for i in self.queues[k]):
+                return k
+        for k in sorted(self.queues):
+            if any(i.call == call_u for i in self.queues[k]):
+                return k
+        return None
+
+    def _remove_call_locked(
+        self, call: str, key: Optional[QueueKey] = None, keys: Optional[list[QueueKey]] = None
+    ) -> bool:
+        """Remove call from one key, an explicit key list, or everywhere."""
+        call_u = (call or "").strip().upper()
+        if keys is None:
+            keys = [key] if key is not None else list(self.queues)
+        removed = False
+        for k in keys:
+            items = self.queues.get(k)
+            if not items:
+                continue
+            new = [i for i in items if i.call != call_u]
+            if len(new) != len(items):
+                removed = True
+                if new:
+                    self.queues[k] = new
+                else:
+                    self.queues.pop(k, None)
+        return removed
+
     def _prune_cqs_locked(self) -> None:
         self._roll_logged_day_locked()
         if self.logged_today:
@@ -1030,91 +1277,143 @@ class CallQueue:
         if len(self.recent_cqs) > 80:
             self.recent_cqs = self.recent_cqs[-80:]
 
-    def add(self, call: str, note: str = "") -> str:
+    def add(self, call: str, note: str = "", band: Optional[str] = None, mode: Optional[str] = None) -> str:
+        """Queue a callsign on a (band, mode) key.
+
+        band/mode default to the currently tuned radio; when no radio status
+        is known the call goes to the wildcard (ANY, ANY) queue applying
+        everywhere. Pass explicit band=/mode= to pre-stage a call for another
+        band/mode, or band='ANY'/mode='ANY' for the wildcard queue.
+        """
         call = call.strip().upper()
         if not call:
             return "empty call"
         with self.lock:
-            if any(i.call == call for i in self.queue):
-                return f"{call} already queued"
-            self.queue.append(QueueItem(call=call, note=note))
+            key = self._resolve_key_locked(band, mode)
+            items = self.queues.setdefault(key, [])
+            if any(i.call == call for i in items):
+                return f"{call} already queued on {key_str(key)}"
+            items.append(QueueItem(call=call, note=note))
             self._save_locked()
-            self.event(f"queued {call}" + (f" ({note})" if note else ""))
+            self.event(f"queued {call} on {key_str(key)}" + (f" ({note})" if note else ""))
             ident = self.ident
         self._highlight(ident, call, queued=True)
-        return f"queued {call}"
+        return f"queued {call} on {key_str(key)}"
 
-    def remove(self, call: str) -> str:
+    def remove(self, call: str, band: Optional[str] = None, mode: Optional[str] = None) -> str:
+        """Remove call. Both band+mode -> only that queue; neither -> everywhere.
+
+        Partial key (only one of band/mode) is rejected; nothing is removed.
+        Active target is only cleared if it was removed from its own key
+        (or removal is from every queue).
+        """
         call = call.strip().upper()
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "remove needs both band and mode (or neither for all queues)"
         with self.lock:
-            self.queue = [i for i in self.queue if i.call != call]
-            if self.active == call:
+            if band is not None and mode is not None:
+                key: Optional[QueueKey] = queue_key(band, mode)
+                self._remove_call_locked(call, key=key)
+            else:
+                key = None
+                self._remove_call_locked(call)
+            if self.active == call and (key is None or key == self.active_key):
                 self.active = None
+                self.active_started = 0.0
+                self.active_last_heard = 0.0
                 self.cycles_on_active = 0
                 self.heard_reply = False
             self._save_locked()
             ident = self.ident
-            self.event(f"removed {call}")
+            self.event(f"removed {call}" + (f" from {key_str(key)}" if key else ""))
         self._highlight(ident, call, queued=False)
         return f"removed {call}"
 
-    def clear(self) -> str:
+    def clear(self, band: Optional[str] = None, mode: Optional[str] = None) -> str:
+        """Clear one (band, mode) queue, or every queue when no key is given.
+
+        Both band+mode -> clear just that key; neither -> clear all.
+        Partial key (only one of band/mode) is rejected; nothing is cleared.
+        Active target is only cleared if it was in a cleared queue.
+        """
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "clear needs both band and mode (or neither for all queues)"
         with self.lock:
             n = len(self.queue)
             calls = [i.call for i in self.queue]
             self.queue = []
             self.active = None
+            self.active_started = 0.0
+            self.active_last_heard = 0.0
             self.cycles_on_active = 0
             self.heard_reply = False
             self._save_locked()
             ident = self.ident
-            self.event(f"cleared queue ({n})")
+            self.event(f"cleared {scope} ({n})")
         for call in calls:
             self._highlight(ident, call, queued=False)
         return f"cleared {n}"
 
-    def move(self, call: str, direction: str) -> str:
+    def move(self, call: str, direction: str, band: Optional[str] = None, mode: Optional[str] = None) -> str:
         """Reorder queue. direction is 'up' (toward top) or 'down'."""
         call = call.strip().upper()
         direction = (direction or "").strip().lower()
         if direction not in ("up", "down"):
             return "direction must be up or down"
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "move needs both band and mode (or neither to auto-find)"
         with self.lock:
-            idx = next((i for i, q in enumerate(self.queue) if q.call == call), -1)
-            if idx < 0:
+            explicit = queue_key(band, mode) if (band is not None and mode is not None) else None
+            key = self._find_key_with_locked(call, explicit)
+            if key is None:
                 return f"{call} not in queue"
+            queue = self.queues[key]
+            idx = next((i for i, q in enumerate(queue) if q.call == call), -1)
             if direction == "up":
                 if idx == 0:
                     return f"{call} already at top"
-                self.queue[idx - 1], self.queue[idx] = self.queue[idx], self.queue[idx - 1]
+                queue[idx - 1], queue[idx] = queue[idx], queue[idx - 1]
             else:
-                if idx >= len(self.queue) - 1:
+                if idx >= len(queue) - 1:
                     return f"{call} already at bottom"
-                self.queue[idx + 1], self.queue[idx] = self.queue[idx], self.queue[idx + 1]
+                queue[idx + 1], queue[idx] = queue[idx], queue[idx + 1]
             self._save_locked()
-            self.event(f"moved {call} {direction}")
+            self.event(f"moved {call} {direction} on {key_str(key)}")
         return f"moved {call} {direction}"
 
-    def reorder(self, call: str, index: int) -> str:
-        """Move ``call`` to absolute queue index (0 = top)."""
+    def reorder(self, call: str, index: int, band: Optional[str] = None, mode: Optional[str] = None) -> str:
+        """Move ``call`` to absolute queue index (0 = top) within its (band, mode) queue."""
         call = call.strip().upper()
         try:
             index = int(index)
         except (TypeError, ValueError):
             return "index must be integer"
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "reorder needs both band and mode (or neither to auto-find)"
         with self.lock:
-            idx = next((i for i, q in enumerate(self.queue) if q.call == call), -1)
-            if idx < 0:
+            explicit = queue_key(band, mode) if (band is not None and mode is not None) else None
+            key = self._find_key_with_locked(call, explicit)
+            if key is None:
                 return f"{call} not in queue"
-            if not self.queue:
+            queue = self.queues[key]
+            idx = next((i for i, q in enumerate(queue) if q.call == call), -1)
+            if not queue:
                 return "queue empty"
-            index = max(0, min(index, len(self.queue) - 1))
+            index = max(0, min(index, len(queue) - 1))
             if idx == index:
                 return f"{call} unchanged"
-            item = self.queue.pop(idx)
-            self.queue.insert(index, item)
+            item = queue.pop(idx)
+            queue.insert(index, item)
             self._save_locked()
-            self.event(f"moved {call} to #{index + 1}")
+            self.event(f"moved {call} to #{index + 1} on {key_str(key)}")
         return f"moved {call} to #{index + 1}"
 
     def add_lever(self, tag: str, weight: int = 10) -> str:
@@ -1180,14 +1479,29 @@ class CallQueue:
         return best_tag
 
     def _cq_priority_score_locked(self, call: str, dir_str: str) -> Optional[int]:
-        """Priority for a CQ candidate. Lever matches always beat the callsign queue."""
+        """Priority for a CQ candidate. Lever matches always beat the callsign queue.
+
+        Queue scoring only considers per-band/mode queues matching the current
+        band/mode (or wildcard ANY keys); score = 100_000 - index *within
+        each* matching queue, best score across keys wins. _matching_keys_locked
+        orders exact -> partial-wildcard -> ANY/ANY for picking `active_key`
+        and attempts; tie-breaks among equal scores fall back to recent-CQ
+        order (stable).
+        """
         w = self._lever_weight_locked(dir_str)
         if w is not None:
             return 1_000_000 + int(w)
-        idx = next((i for i, q in enumerate(self.queue) if q.call == call), -1)
-        if idx >= 0:
-            return 100_000 - idx
-        return None
+        call_u = (call or "").strip().upper()
+        cur = self._current_key_locked()
+        best: Optional[int] = None
+        for k in self._matching_keys_locked(cur):
+            for idx, q in enumerate(self.queues[k]):
+                if q.call != call_u:
+                    continue
+                sc = 100_000 - idx
+                if best is None or sc > best:
+                    best = sc
+        return best
 
     def _higher_priority_fresh_locked(
         self, target: str, dir_str: str = ""
@@ -1197,12 +1511,15 @@ class CallQueue:
         if my is None:
             return None
         now = time.time()
+        cur = self._current_key_locked()
         best_call: Optional[str] = None
         best_score = my
         for e in self.recent_cqs:
             if now - float(e["t"]) > PRIORITY_FRESH_S:
                 continue
             if e["call"] == target:
+                continue
+            if not self._cq_on_current_locked(e, cur):
                 continue
             sc = self._cq_priority_score_locked(e["call"], e.get("dir") or "")
             if sc is not None and sc > best_score:
@@ -1215,7 +1532,10 @@ class CallQueue:
             self.armed = value
             if not value:
                 self.active = None
+                self.active_started = 0.0
+                self.active_last_heard = 0.0
                 self.cycles_on_active = 0
+                self.heard_reply = False
             self.event("ARMED — will answer queued CQs" if value else "disarmed")
         return "armed" if value else "disarmed"
 
@@ -1226,21 +1546,29 @@ class CallQueue:
         1. ``active`` — station we already Replied to
         2. WSJT-X ``dx_call`` if that call is still queued
         3. Head of the queue — next station we are waiting to hear CQ
+
+        Removes the call from every queue.
         """
         with self.lock:
             dx = (self.status.get("dx_call") or "").upper()
+            cur = self._current_key_locked()
             call = self.active
-            if not call and dx and any(i.call == dx for i in self.queue):
+            if not call and dx and self._queued_for_current_locked(dx, cur):
                 call = dx
-            if not call and self.queue:
-                call = self.queue[0].call
+            if not call:
+                matching = self._matching_keys_locked(cur)
+                if matching:
+                    call = self.queues[matching[0]][0].call
             if not call:
                 return "nothing to skip"
             ident = self.ident
             was_active = self.active == call
-            self.queue = [i for i in self.queue if i.call != call]
+            # Drop the call from every queue (consistent with base + drop-active).
+            self._remove_call_locked(call)
             if self.active == call:
                 self.active = None
+                self.active_started = 0.0
+                self.active_last_heard = 0.0
                 self.cycles_on_active = 0
                 self.heard_reply = False
             self._skip_ignore_dx = call
@@ -1260,18 +1588,80 @@ class CallQueue:
             ident = self.ident
             self.armed = False
             self.active = None
+            self.active_started = 0.0
+            self.active_last_heard = 0.0
             self.cycles_on_active = 0
+            self.heard_reply = False
             self.event("Halt Tx + disarmed")
         self._send(pack_halt_tx(ident, auto_tx_only=False))
         return "halted"
+
+    def _note_active_heard_locked(self, msg: str, de: str = "") -> None:
+        """Refresh ``active_last_heard`` when active gives a usable signal.
+
+        Called for every decode. Whether the refreshed clock is *applied* is
+        decided by ``_active_silence_exceeded_locked`` (advance only while
+        ``not heard_reply`` and not transmitting, etc.). Signs of life:
+        active re-calls CQ/QRZ, or active directs a message at us. Active
+        transmitting to somebody *else* is NOT a sign of life — that is
+        exactly 'stops calling' / drifting away mid-CQ.
+        """
+        if not self.active:
+            return
+        call = self.active.upper()
+        text = (msg or "").strip()
+        cq = parse_cq(text)
+        if cq and (cq["call"] or "").upper() == call:
+            self.active_last_heard = time.time()
+            return
+        if self._callback_from(text, (de or "").upper()) == call:
+            self.active_last_heard = time.time()
+            return
+
+    def _active_silence_exceeded_locked(self, now: float) -> bool:
+        """Active station stopped calling / drifted away mid-CQ (no QSO started)."""
+        if not self.active:
+            return False
+        if self.heard_reply:
+            return False  # established QSO / callback: stay until QSO Logged
+        if self.silence_timeout <= 0:
+            return False  # disabled
+        if self.status.get("transmitting"):
+            return False  # can't hear anyone while WE transmit (half-duplex)
+        last = self.active_last_heard or self.active_started
+        if last <= 0:
+            return False
+        return (now - last) >= self.silence_timeout
+
+    def check_active_silence(self) -> None:
+        """Auto-advance hunt rotation if active stops calling or drifts away mid-CQ."""
+        with self.lock:
+            now = time.time()
+            if not self._active_silence_exceeded_locked(now):
+                return
+            ident = self.ident
+            halt_call = self.active
+            last = self.active_last_heard or self.active_started
+            since = int(max(0, now - last))
+            self._drop_active_locked(
+                f"not heard for {since}s — stopped calling / drifted away, advancing"
+            )
+        self._send(pack_halt_tx(ident, auto_tx_only=False))
+        if halt_call:
+            self._highlight(ident, halt_call, queued=False)
+        # If another queued station CQ'd recently, Reply immediately.
+        self._try_next_queued_cq()
 
     def _drop_active_locked(self, reason: str) -> None:
         call = self.active
         if not call:
             return
         self.event(f"{call}: {reason}")
-        self.queue = [i for i in self.queue if i.call != call]
+        # Consistent with QSO-logged / base: drop the call from every queue.
+        self._remove_call_locked(call)
         self.active = None
+        self.active_started = 0.0
+        self.active_last_heard = 0.0
         self.cycles_on_active = 0
         self.heard_reply = False
         self._skip_ignore_dx = call
@@ -1343,10 +1733,19 @@ class CallQueue:
                 return
             band = hz_to_band(self.status["dial_freq"]) if self.status.get("dial_freq") else ""
             mode_name = (self.status.get("mode") or "").upper()
+            cur = self._current_key_locked()
             now = time.time()
+            # Never re-pick a station we just dropped (Skip / TX-timeout /
+            # silence advance): its last CQ is still fresh and lever matches
+            # score regardless of queue membership. Honour the ignore window.
+            skip_dx: Optional[str] = None
+            if self._skip_ignore_dx and now < self._skip_ignore_until:
+                skip_dx = self._skip_ignore_dx
             fresh: list[dict[str, Any]] = []
             for e in self.recent_cqs:
                 if now - float(e["t"]) > PRIORITY_FRESH_S:
+                    continue
+                if skip_dx and e["call"] == skip_dx:
                     continue
                 if not e.get("message") or not e.get("mode"):
                     continue
@@ -1354,6 +1753,9 @@ class CallQueue:
                     # Outside the operator's band watch — never answer CQ on it.
                     return
                 if not self._mode_allowed(e.get("mode")):
+                    continue
+                if not self._cq_on_current_locked(e, cur):
+                    # CQ heard on another band/mode — not for this queue.
                     continue
                 fresh.append(e)
             if not fresh:
@@ -1379,12 +1781,20 @@ class CallQueue:
             if self._busy_locked() and dx not in ("", target):
                 return
             self.active = target
+            self.active_key = cur
             self.active_started = now
+            self.active_last_heard = now
             self.cycles_on_active = 0
             self.heard_reply = False
-            for item in self.queue:
-                if item.call == target:
-                    item.attempts += 1
+            for k in self._matching_keys_locked(cur):
+                hit = False
+                for item in self.queues[k]:
+                    if item.call == target:
+                        item.attempts += 1
+                        hit = True
+                        break
+                if hit:
+                    self.active_key = k
                     break
             self._save_locked()
             msg = str(e["message"])
@@ -1449,6 +1859,8 @@ class CallQueue:
             if halt_call:
                 self._highlight(halt_ident, halt_call, queued=False)
             self._try_next_queued_cq()
+        else:
+            self.check_active_silence()
 
     def on_clear(self) -> None:
         # Band Activity was erased: prior decodes can no longer be Replied to.
@@ -1465,13 +1877,12 @@ class CallQueue:
             self.event(f"logged {call}  {qso.get('report_sent','')}/{qso.get('report_rcvd','')}  {band}")
             if self.active and self.active == call:
                 ident = self.ident
+                # QSO worked on this band/mode: drop them from every queue.
                 self._drop_active_locked("QSO logged — next in queue on their next CQ")
             else:
-                # Even if we weren't the one who started it, drop them from the queue.
-                before = len(self.queue)
-                self.queue = [i for i in self.queue if i.call != call]
+                # Even if we weren't the one who started it, drop them from every queue.
                 ident = self.ident
-                if len(self.queue) != before:
+                if self._remove_call_locked(call):
                     self._save_locked()
                     self.event(f"{call} removed from queue after log")
         if call:
@@ -1520,6 +1931,9 @@ class CallQueue:
             band = hz_to_band(st["dial_freq"]) if st.get("dial_freq") else ""
             mode_name = (st.get("mode") or MODE_MARKERS.get(dec.get("mode") or "", "")).upper()
 
+            # Hunt rotation: CQ re-call or a message to us from active is a sign of life.
+            self._note_active_heard_locked(msg, de)
+
             if cq:
                 self._note_cq_locked(
                     {
@@ -1534,6 +1948,9 @@ class CallQueue:
                         "low_confidence": dec["low_confidence"],
                         "message": msg,
                         "t": time.time(),
+                        "band": canon_band_key(band),
+                        # canonical mode key (not just the decode marker)
+                        "mode_key": canon_mode_key(mode_name),
                     }
                 )
 
@@ -1562,7 +1979,9 @@ class CallQueue:
                     tx_live = bool(st.get("tx_enabled") or st.get("transmitting"))
                     if self.active != callback_from:
                         self.active = callback_from
+                        self.active_key = self._current_key_locked()
                         self.active_started = time.time()
+                        self.active_last_heard = time.time()
                         self.cycles_on_active = 0
                         self.heard_reply = True
                         self.event(
@@ -1583,7 +2002,14 @@ class CallQueue:
             if snap is None and cq:
                 target = cq["call"]
                 dir_str = cq.get("dir") or ""
-                score = self._cq_priority_score_locked(target, dir_str)
+                # Same per-band/mode gate as _try_next_queued_cq: CQ must be
+                # heard on the currently tuned band/mode (or a wildcard key).
+                cur_key = self._current_key_locked()
+                on_current = self._cq_on_current_locked(
+                    {"band": canon_band_key(band), "mode_key": canon_mode_key(mode_name)},
+                    cur_key,
+                )
+                score = self._cq_priority_score_locked(target, dir_str) if on_current else None
                 if score is not None:
                     self._roll_logged_day_locked()
                     if self.skip_b4 and (
@@ -1595,8 +2021,7 @@ class CallQueue:
                             else f"already logged this session on {band} {mode_name}"
                         )
                         self.event(f"{target} skipped ({why})")
-                        if any(i.call == target for i in self.queue):
-                            self.queue = [i for i in self.queue if i.call != target]
+                        if self._remove_call_locked(target):
                             self._save_locked()
                     elif special in (6, 7):  # Fox / Hound
                         self.event(
@@ -1625,11 +2050,20 @@ class CallQueue:
                         if not blocker:
                             self.active = target
                             self.active_started = time.time()
+                            self.active_last_heard = time.time()
                             self.cycles_on_active = 0
                             self.heard_reply = False
-                            for i in self.queue:
-                                if i.call == target:
-                                    i.attempts += 1
+                            cur = self._current_key_locked()
+                            self.active_key = cur
+                            for k in self._matching_keys_locked(cur):
+                                hit = False
+                                for i in self.queues[k]:
+                                    if i.call == target:
+                                        i.attempts += 1
+                                        hit = True
+                                        break
+                                if hit:
+                                    self.active_key = k
                                     break
                             self._save_locked()
                             lever = self._matching_lever_tag_locked(dir_str)
@@ -1640,22 +2074,23 @@ class CallQueue:
                             snap = self._make_snap_locked(ident, dec, msg)
                             highlight_call = target
 
-        if snap is None:
-            return
-        pkt = pack_reply(
-            snap.ident,
-            snap.time,
-            snap.snr,
-            snap.dt,
-            snap.df,
-            snap.mode,
-            snap.message,
-            snap.low_confidence,
-            modifiers=MOD_NONE,
-        )
-        self._send(pkt)
-        if highlight_call:
-            self._highlight(ident, highlight_call, queued=True)
+        if snap is not None:
+            pkt = pack_reply(
+                snap.ident,
+                snap.time,
+                snap.snr,
+                snap.dt,
+                snap.df,
+                snap.mode,
+                snap.message,
+                snap.low_confidence,
+                modifiers=MOD_NONE,
+            )
+            self._send(pkt)
+            if highlight_call:
+                self._highlight(ident, highlight_call, queued=True)
+        # Hunt rotation hardening: auto-advance if active stopped calling / drifted away.
+        self.check_active_silence()
 
     def _highlight(self, ident: str, call: str, queued: bool) -> None:
         if not call or not ident:
@@ -1709,6 +2144,8 @@ def udp_loop(q: CallQueue, sock: socket.socket, stop: threading.Event) -> None:
         try:
             data, addr = sock.recvfrom(65535)
         except socket.timeout:
+            # Idle tick: hunt-rotation silence watchdog still runs when nothing arrives.
+            q.check_active_silence()
             continue
         except OSError:
             if stop.is_set():
@@ -1767,7 +2204,8 @@ HTML = """<!DOCTYPE html>
  .drag-handle:active{cursor:grabbing}
  tr.dragging{opacity:.45}
  tr.drag-over{box-shadow:inset 0 2px 0 #6af}
- #queue tbody tr[data-call]{cursor:default}
+ .queue tbody tr[data-call]{cursor:default}
+ .queue-group{margin:10px 0 14px;border:1px solid #2a2a2a;border-radius:8px;padding:6px 10px 4px}
  tr.lever-hit{background:#1a2438}
  tr.lever-hit td{border-bottom-color:#3a5080}
  .lever-badge{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;
@@ -1830,10 +2268,21 @@ HTML = """<!DOCTYPE html>
       <option value="5">5</option>
     </select>
   </label>
+  <label class="muted tip" data-tip="Auto-advance hunt rotation: drop the active station and call the next queued CQ if it stops calling (no CQ re-call, no answer) or drifts away for this long. Off disables; QSOs in progress are unaffected.">Silence
+    <select id="silence_timeout" onchange="post('/api/silence-timeout',{seconds:+this.value})">
+      <option value="0">off</option>
+      <option value="45">45 s</option>
+      <option value="90">90 s</option>
+      <option value="120">2 min</option>
+      <option value="180">3 min</option>
+    </select>
+  </label>
 </div>
 <div class="row">
   <input id="call" class="tip" data-tip="Type a callsign and press Enter or Add. Queue is saved to disk across restarts." placeholder="callsign" onkeydown="if(event.key==='Enter')add()">
-  <button class="tip" data-tip="Append this callsign to the queue (worked top-down when several are calling)." onclick="add()">Add to queue</button>
+  <input id="add_band" class="tip" data-tip="Band for this call (e.g. 20m, 40m). Blank = currently tuned band. 'ANY' = any band." placeholder="band" style="width:7em">
+  <input id="add_mode" class="tip" data-tip="Mode for this call (e.g. FT8, FT4). Blank = current mode. 'ANY' = any mode." placeholder="mode" style="width:7em">
+  <button class="tip" data-tip="Append this callsign to the queue for the given band/mode (worked top-down when several are calling). Blank band/mode = currently tuned radio." onclick="add()">Add to queue</button>
   <label class="muted tip" data-tip="Remove a station from Recent CQs after this long without a new CQ from them.">Clear CQ after
     <select id="cq_ttl" onchange="post('/api/cq-ttl',{seconds:+this.value})">
       <option value="0">never</option>
@@ -1855,10 +2304,10 @@ HTML = """<!DOCTYPE html>
 </div>
 <table id="levers"><thead><tr><th>Tag</th><th>Weight</th><th></th></tr></thead><tbody></tbody></table>
 <div class="row">
-  <h2 class="tip" style="margin:0;flex:1" data-tip="Stations to answer on their next CQ/QRZ. Drag rows to reorder — higher rows win when two are calling. CQ levers still outrank this list. Persisted on disk.">Queue</h2>
-  <button class="tip" data-tip="Empty the entire queue and clear the active target. Does not Halt Tx by itself." onclick="if(confirm('Clear the entire queue?'))post('/api/queue/clear')">Clear queue</button>
+  <h2 class="tip" style="margin:0;flex:1" data-tip="Stations to answer on their next CQ/QRZ, split into one queue per band/mode. Only the queue for the currently tuned band/mode (plus ANY wildcard queues) is worked. Drag rows to reorder — higher rows win when two are calling. CQ levers still outrank this list. Persisted on disk.">Queues <span class="muted" style="font-size:12px">one per band/mode</span></h2>
+  <button class="tip" data-tip="Empty the entire queue on every band/mode and clear the active target. Does not Halt Tx by itself." onclick="if(confirm('Clear ALL queues on every band/mode?'))post('/api/queue/clear')">Clear all queues</button>
 </div>
-<table id="queue"><thead><tr><th class="tip" data-tip="Drag the handle to reorder."></th><th>Call</th><th>Note</th><th>Attempts</th><th></th></tr></thead><tbody></tbody></table>
+<div id="queues"></div>
 <div class="row">
   <h2 class="tip" style="margin:0;flex:1" data-tip="Deduped CQ/QRZ decodes. Age since last heard. Logged-today UTC calls are hidden. DXCC from cty.dat.">Recent CQs</h2>
   <label class="muted tip" data-tip="How already-queued callsigns appear in Recent CQs: none, highlight, hide queue button, or both.">Queued stations
@@ -1894,7 +2343,12 @@ async function post(url, body){
 async function add(){
   const c = document.getElementById('call').value.trim();
   if(!c) return;
-  await post('/api/queue',{call:c});
+  const band = document.getElementById('add_band').value.trim();
+  const mode = document.getElementById('add_mode').value.trim();
+  const body = {call:c};
+  if(band) body.band = band;
+  if(mode) body.mode = mode;
+  await post('/api/queue',body);
   document.getElementById('call').value='';
 }
 function ageLabel(sec){
@@ -1927,6 +2381,11 @@ async function refresh(){
     const tv = String(s.timeout_cycles ?? 3);
     if([...turns.options].some(o => o.value === tv)) turns.value = tv;
   }
+  const sil = document.getElementById('silence_timeout');
+  if(sil && document.activeElement !== sil){
+    const sv = String(Math.round(s.silence_timeout ?? 90));
+    if([...sil.options].some(o => o.value === sv)) sil.value = sv;
+  }
   const ttl = document.getElementById('cq_ttl');
   if(document.activeElement !== ttl){
     const v = String(s.cq_ttl ?? 600);
@@ -1949,18 +2408,7 @@ async function refresh(){
      <td><button class="tip" data-tip="Remove this CQ lever." data-tag="${attr(lev.tag)}"
           onclick="post('/api/levers/delete',{tag:this.dataset.tag})">remove</button></td></tr>`
   ).join('') || '<tr><td colspan=3 class="muted">none — add DX, POTA, … to auto-call those CQs above the queue</td></tr>';
-  document.querySelector('#queue tbody').innerHTML = (s.queue||[]).map((i) => {
-    const isActive = !!s.active && s.active === i.call;
-    const badge = isActive
-      ? (s.heard_reply
-          ? '<span class="calling-badge tip" data-tip="In a callback QSO with this station until logged.">QSO</span>'
-          : '<span class="calling-badge tip" data-tip="Currently calling this station ('+esc(String(s.cycles_on_active||0))+'/'+esc(String(s.timeout_cycles||3))+' TX turns).">calling</span>')
-      : '';
-    const rowCls = isActive ? ' class="active-call"' : '';
-    return `<tr${rowCls} data-call="${attr(i.call)}"><td class="drag-handle tip" draggable="true" data-tip="Drag to reorder (higher = higher priority)">⠿</td>
-     <td class="callsign">${esc(i.call)}${badge}</td><td>${esc(i.note||'')}</td><td title="How many times auto-Reply has been started for this call">${i.attempts}</td>
-     <td><button class="tip" data-tip="Remove this callsign from the queue." data-call="${attr(i.call)}" onclick="rm(this.dataset.call)">remove</button></td></tr>`;
-  }).join('') || '<tr><td colspan=5 class="muted">empty</td></tr>';
+  renderQueues(s);
   document.querySelector('#cqs tbody').innerHTML = (s.recent_cqs||[]).map(i => {
     const queued = !!i.queued;
     const lever = i.lever_tag;
@@ -1996,16 +2444,57 @@ function dxccLabel(i){
 function esc(s){ return String(s).replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function attr(s){ return esc(s); }
-async function rm(call){
-  await fetch('/api/queue/'+encodeURIComponent(call),{method:'DELETE'});
+
+function renderQueues(s){
+  const root = document.getElementById('queues');
+  const groups = s.queues || [];
+  const cur = s.current_key || '';
+  if(!groups.length){
+    root.innerHTML = '<p class="muted">No queued calls. Add a call above (blank band/mode = currently tuned radio) or click queue in Recent CQs.</p>';
+    return;
+  }
+  root.innerHTML = groups.map(g => {
+    const band = g.band, mode = g.mode, key = g.key;
+    const isCurrent = key === cur;
+    const any = band === 'ANY' || mode === 'ANY';
+    const rows = (g.items||[]).map(i => {
+      const isActive = !!s.active && s.active === i.call && (!s.active_key || s.active_key === key);
+      const badge = isActive
+        ? (s.heard_reply
+            ? '<span class="calling-badge tip" data-tip="In a callback QSO with this station until logged.">QSO</span>'
+            : '<span class="calling-badge tip" data-tip="Currently calling this station ('+esc(String(s.cycles_on_active||0))+'/'+esc(String(s.timeout_cycles||3))+' TX turns).">calling</span>')
+        : '';
+      const rowCls = isActive ? ' class="active-call"' : '';
+      return `<tr${rowCls} data-call="${attr(i.call)}" data-band="${attr(band)}" data-mode="${attr(mode)}"><td class="drag-handle tip" draggable="true" data-tip="Drag to reorder (higher = higher priority)">⠿</td>
+       <td class="callsign">${esc(i.call)}${badge}</td><td>${esc(i.note||'')}</td><td title="How many times auto-Reply has been started for this call">${i.attempts}</td>
+       <td><button class="tip" data-tip="Remove this callsign from this queue." data-call="${attr(i.call)}" onclick="rm(this.dataset.call, this.closest('tr').dataset.band, this.closest('tr').dataset.mode)">remove</button></td></tr>`;
+    }).join('');
+    const badge = (isCurrent ? ' <span class="calling-badge" title="Currently tuned band/mode — this queue is active.">current</span>' : '')
+      + (any ? ' <span class="lever-badge" title="Wildcard queue: applies on every band/mode not covered by a more specific queue.">wildcard</span>' : '');
+    return `<div class="queue-group" data-key="${attr(key)}">
+      <div class="row">
+        <h3 class="tip" style="margin:0;flex:1" data-tip="Queue for band ${esc(band)} / mode ${esc(mode)}. Only worked when this band/mode (or wildcard ANY) matches the radio.">${esc(band)} / ${esc(mode)}${badge}</h3>
+        <button class="tip" data-tip="Empty just this queue." data-band="${attr(band)}" data-mode="${attr(mode)}" onclick="if(confirm('Clear queue '+this.dataset.band+' / '+this.dataset.mode+'?'))post('/api/queue/clear',{band:this.dataset.band,mode:this.dataset.mode})">Clear</button>
+      </div>
+      <table class="queue" data-band="${attr(band)}" data-mode="${attr(mode)}"><thead><tr><th class="tip" data-tip="Drag the handle to reorder."></th><th>Call</th><th>Note</th><th>Attempts</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    </div>`;
+  }).join('');
+}
+
+async function rm(call, band, mode){
+  const q = new URLSearchParams();
+  if(band !== undefined && band !== null) q.set('band', band);
+  if(mode !== undefined && mode !== null) q.set('mode', mode);
+  const suffix = q.toString() ? ('?'+q.toString()) : '';
+  await fetch('/api/queue/'+encodeURIComponent(call)+suffix,{method:'DELETE'});
   await refresh();
 }
 
-const queueBody = document.querySelector('#queue tbody');
+const queuesRoot = document.getElementById('queues');
 function clearDragOver(){
-  queueBody.querySelectorAll('tr.drag-over').forEach(r => r.classList.remove('drag-over'));
+  queuesRoot.querySelectorAll('tr.drag-over').forEach(r => r.classList.remove('drag-over'));
 }
-queueBody.addEventListener('dragstart', e => {
+queuesRoot.addEventListener('dragstart', e => {
   const handle = e.target.closest('.drag-handle');
   const tr = handle && handle.closest('tr[data-call]');
   if(!tr){ e.preventDefault(); return; }
@@ -2015,14 +2504,14 @@ queueBody.addEventListener('dragstart', e => {
   e.dataTransfer.effectAllowed = 'move';
   e.dataTransfer.setData('text/plain', dragCall);
 });
-queueBody.addEventListener('dragend', () => {
+queuesRoot.addEventListener('dragend', () => {
   queueDragging = false;
   dragCall = null;
   clearDragOver();
-  queueBody.querySelectorAll('tr.dragging').forEach(r => r.classList.remove('dragging'));
+  queuesRoot.querySelectorAll('tr.dragging').forEach(r => r.classList.remove('dragging'));
   refresh();
 });
-queueBody.addEventListener('dragover', e => {
+queuesRoot.addEventListener('dragover', e => {
   if(!dragCall) return;
   const tr = e.target.closest('tr[data-call]');
   if(!tr) return;
@@ -2031,23 +2520,24 @@ queueBody.addEventListener('dragover', e => {
   clearDragOver();
   if(tr.dataset.call !== dragCall) tr.classList.add('drag-over');
 });
-queueBody.addEventListener('dragleave', e => {
+queuesRoot.addEventListener('dragleave', e => {
   const tr = e.target.closest('tr[data-call]');
   if(tr) tr.classList.remove('drag-over');
 });
-queueBody.addEventListener('drop', async e => {
+queuesRoot.addEventListener('drop', async e => {
   e.preventDefault();
   const tr = e.target.closest('tr[data-call]');
   const call = dragCall;
   clearDragOver();
   queueDragging = false;
   dragCall = null;
-  queueBody.querySelectorAll('tr.dragging').forEach(r => r.classList.remove('dragging'));
+  queuesRoot.querySelectorAll('tr.dragging').forEach(r => r.classList.remove('dragging'));
   if(!tr || !call){ refresh(); return; }
-  const rows = [...queueBody.querySelectorAll('tr[data-call]')];
+  const tbody = tr.closest('tbody');
+  const rows = tbody ? [...tbody.querySelectorAll('tr[data-call]')] : [];
   const toIndex = rows.indexOf(tr);
   if(toIndex < 0 || tr.dataset.call === call){ refresh(); return; }
-  await post('/api/queue/reorder', {call, index: toIndex});
+  await post('/api/queue/reorder', {call, index: toIndex, band: tr.dataset.band, mode: tr.dataset.mode});
 });
 
 const helpFab = document.getElementById('help_fab');
@@ -2085,6 +2575,19 @@ refresh();
 </script>
 </body></html>
 """
+
+
+def _opt_str(v: Any) -> Optional[str]:
+    """Optional string field: missing/empty -> None; otherwise string."""
+    return _norm_opt(v)
+
+
+def _norm_opt(v: Any) -> Optional[str]:
+    """Normalize an optional value: None/'' -> None; else stripped string."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s or None
 
 
 def _inline_md(text: str) -> str:
@@ -2257,13 +2760,31 @@ def make_handler(q: CallQueue):
                 data = {}
             path = urlparse(self.path).path
             if path == "/api/queue":
-                self._json({"ok": q.add(str(data.get("call") or ""), str(data.get("note") or ""))})
+                self._json({"ok": q.add(
+                    str(data.get("call") or ""),
+                    str(data.get("note") or ""),
+                    band=_opt_str(data.get("band")),
+                    mode=_opt_str(data.get("mode")),
+                )})
             elif path == "/api/queue/move":
-                self._json({"ok": q.move(str(data.get("call") or ""), str(data.get("dir") or ""))})
+                self._json({"ok": q.move(
+                    str(data.get("call") or ""),
+                    str(data.get("dir") or ""),
+                    band=_opt_str(data.get("band")),
+                    mode=_opt_str(data.get("mode")),
+                )})
             elif path == "/api/queue/reorder":
-                self._json({"ok": q.reorder(str(data.get("call") or ""), data.get("index"))})
+                self._json({"ok": q.reorder(
+                    str(data.get("call") or ""),
+                    data.get("index"),
+                    band=_opt_str(data.get("band")),
+                    mode=_opt_str(data.get("mode")),
+                )})
             elif path == "/api/queue/clear":
-                self._json({"ok": q.clear()})
+                self._json({"ok": q.clear(
+                    band=_opt_str(data.get("band")),
+                    mode=_opt_str(data.get("mode")),
+                )})
             elif path == "/api/levers":
                 try:
                     weight = int(data.get("weight", 10))
@@ -2294,6 +2815,14 @@ def make_handler(q: CallQueue):
                 if turns not in (1, 3, 5):
                     turns = 3
                 self._json({"ok": q.set_timeout_cycles(turns)})
+            elif path == "/api/silence-timeout":
+                try:
+                    seconds = float(data.get("seconds"))
+                except (TypeError, ValueError):
+                    seconds = 90.0
+                if seconds < 0:
+                    seconds = 0.0
+                self._json({"ok": q.set_silence_timeout(seconds)})
             elif path == "/api/queued-cq-style":
                 self._json({"ok": q.set_queued_cq_style(str(data.get("style") or ""))})
             elif path == "/api/from-alert":
@@ -2302,7 +2831,12 @@ def make_handler(q: CallQueue):
                 call = str(data.get("call") or "")
                 note = str(data.get("note") or "gt-alert")
                 if data.get("enqueue"):
-                    self._json({"ok": q.add(call, note)})
+                    self._json({"ok": q.add(
+                        call,
+                        note,
+                        band=_opt_str(data.get("band")),
+                        mode=_opt_str(data.get("mode")),
+                    )})
                 else:
                     q.event(f"alert (not auto-queued): {call} {note}")
                     self._json({"ok": "noted", "call": call})
@@ -2310,10 +2844,15 @@ def make_handler(q: CallQueue):
                 self._json({"error": "not found"}, 404)
 
         def do_DELETE(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             prefix = "/api/queue/"
             if path.startswith(prefix):
-                self._json({"ok": q.remove(path[len(prefix):])})
+                call = unquote(path[len(prefix):])
+                query = parse_qs(parsed.query)
+                band = (query.get("band") or [None])[0] or None
+                mode = (query.get("mode") or [None])[0] or None
+                self._json({"ok": q.remove(call, band=band, mode=mode)})
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -2379,18 +2918,19 @@ def self_test() -> None:
     assert "W1ABC" in snap["logged_today"]
 
     q3 = CallQueue(cq_ttl=600)
-    assert q3.add("AA1AAA") == "queued AA1AAA"
-    assert q3.add("BB2BBB") == "queued BB2BBB"
-    assert q3.add("CC3CCC") == "queued CC3CCC"
+    assert q3.add("AA1AAA") == "queued AA1AAA on ANY/ANY"
+    assert q3.add("BB2BBB") == "queued BB2BBB on ANY/ANY"
+    assert q3.add("CC3CCC") == "queued CC3CCC on ANY/ANY"
+    k3 = (ANY_KEY, ANY_KEY)
     assert q3.move("BB2BBB", "up") == "moved BB2BBB up"
-    assert [i.call for i in q3.queue] == ["BB2BBB", "AA1AAA", "CC3CCC"]
+    assert [i.call for i in q3.queues[k3]] == ["BB2BBB", "AA1AAA", "CC3CCC"]
     assert q3.move("BB2BBB", "up") == "BB2BBB already at top"
     assert q3.move("AA1AAA", "down") == "moved AA1AAA down"
-    assert [i.call for i in q3.queue] == ["BB2BBB", "CC3CCC", "AA1AAA"]
+    assert [i.call for i in q3.queues[k3]] == ["BB2BBB", "CC3CCC", "AA1AAA"]
     assert q3.reorder("AA1AAA", 0) == "moved AA1AAA to #1"
-    assert [i.call for i in q3.queue] == ["AA1AAA", "BB2BBB", "CC3CCC"]
+    assert [i.call for i in q3.queues[k3]] == ["AA1AAA", "BB2BBB", "CC3CCC"]
     assert q3.reorder("AA1AAA", 2) == "moved AA1AAA to #3"
-    assert [i.call for i in q3.queue] == ["BB2BBB", "CC3CCC", "AA1AAA"]
+    assert [i.call for i in q3.queues[k3]] == ["BB2BBB", "CC3CCC", "AA1AAA"]
     assert q3.reorder("AA1AAA", 2) == "AA1AAA unchanged"
     now = time.time()
     with q3.lock:
@@ -2406,7 +2946,7 @@ def self_test() -> None:
 
     # CQ directive levers outrank the callsign queue; higher weight wins.
     ql = CallQueue(cq_ttl=600)
-    assert ql.add("W1QUE") == "queued W1QUE"
+    assert ql.add("W1QUE") == "queued W1QUE on ANY/ANY"
     assert ql.add_lever("DX", 50) == "added lever DX=50"
     assert ql.add_lever("POTA", 20) == "added lever POTA=20"
     assert ql.add_lever("dx", 80) == "updated lever DX=80"
@@ -2457,7 +2997,7 @@ def self_test() -> None:
             },
         ]
     assert qs.skip() == "skipped AA1AAA"
-    assert [i.call for i in qs.queue] == ["BB2BBB"]
+    assert [i.call for i in qs.queues[(ANY_KEY, ANY_KEY)]] == ["BB2BBB"]
     assert qs.active == "BB2BBB"
     assert qs.heard_reply is False
 
@@ -2471,7 +3011,7 @@ def self_test() -> None:
         qs2.status = {"tx_enabled": True, "dx_call": "K1AAA", "transmitting": False}
     assert qs2.skip() == "skipped K1AAA"
     assert qs2.active is None or qs2.active == "K2BBB"
-    assert "K1AAA" not in [i.call for i in qs2.queue]
+    assert "K1AAA" not in [i.call for items in qs2.queues.values() for i in items]
     with qs2.lock:
         qs2.status = {"tx_enabled": True, "dx_call": "K1AAA", "transmitting": False}
         assert qs2._busy_locked() is False
@@ -2486,11 +3026,11 @@ def self_test() -> None:
         assert state.is_file()
         q5 = CallQueue(state_path=state)
         assert q5.load_state() == 2
-        assert [i.call for i in q5.queue] == ["K1ABC", "N0CALL"]
-        assert q5.queue[0].note == "dx"
+        assert [i.call for i in q5.queues[(ANY_KEY, ANY_KEY)]] == ["K1ABC", "N0CALL"]
+        assert q5.queues[(ANY_KEY, ANY_KEY)][0].note == "dx"
         assert [(lev.tag, lev.weight) for lev in q5.cq_levers] == [("DX", 40)]
         assert q5.clear() == "cleared 2"
-        assert q5.queue == []
+        assert q5.queues == {}
         # clear() keeps levers; reload should still see DX lever with empty queue
         q6 = CallQueue(state_path=state)
         assert q6.load_state() == 0
@@ -2823,7 +3363,7 @@ def apply_command(q: CallQueue, line: str) -> tuple[Optional[str], bool]:
 
 def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
     print(
-        "commands: add CALL | del CALL | up CALL | down CALL | clear | lever TAG [WEIGHT] | unlever TAG | arm | disarm | halt | skip | tx-turns N | cq-ttl SECONDS | status | quit",
+        "commands: add CALL | del CALL | up CALL | down CALL | clear | lever TAG [WEIGHT] | unlever TAG | arm | disarm | halt | skip | tx-turns N | silence-timeout SECONDS | cq-ttl SECONDS | status | quit",
         flush=True,
     )
     while not stop.is_set():
@@ -2850,6 +3390,16 @@ def main() -> int:
         type=int,
         default=3,
         help="unanswered TX turns before Halt (default 3; UI offers 1/3/5)",
+    )
+    p.add_argument(
+        "--silence-timeout",
+        type=float,
+        default=DEFAULT_SILENCE_TIMEOUT_S,
+        help=(
+            "auto-advance hunt rotation: seconds hearing nothing from the active "
+            "station (no CQ re-call, no answer) before dropping it and calling "
+            f"the next queued station; 0=off (default {DEFAULT_SILENCE_TIMEOUT_S:g})"
+        ),
     )
     p.add_argument(
         "--cq-ttl",
@@ -2910,6 +3460,7 @@ def main() -> int:
         state_path=state_path,
         bands=set(b for b in args.bands.split(",") if b and b.strip()) or None,
         modes=set(m for m in args.modes.split(",") if m and m.strip()) or None,
+        silence_timeout=args.silence_timeout,
     )
     # In TUI mode the curses UI owns the terminal; don't print events to stdout.
     q.echo = not args.tui
