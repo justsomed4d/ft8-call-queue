@@ -14,12 +14,12 @@ queued and heard calling CQ / QRZ.
 
 ## Current capabilities (as of 2026-11-30 session)
 
-- Queue of wanted callsigns (add / del / up / down / reorder / clear), notes, attempt counts.
+- **Per-band / per-mode queues (state v5):** one ordered wanted list per `(BAND, MODE)` key (`20M/FT8`, `40M/FT8`, `20M/FT4`, …) instead of a single global queue; `ANY` wildcard component + `ANY/ANY` wildcard queue applies on every band/mode; legacy v4 single-queue state migrates into `ANY/ANY`; canon band (`20m`→`20M`, out-of-band→ANY) + canon mode (`~`→FT8, `+`→FT4, `:`→FST4/Q65; unknown passthrough; non-string coerced). Queued calls only auto-Reply when the CQ is heard on the matching currently-tuned band/mode. add / del / up / down / reorder / clear take optional `band`/`mode`, notes, attempt counts; keyed ops require both-or-neither, partial keys rejected; `clear`/`remove` partial rejected; removal drops call from every queue; active only cleared when its own key is removed.
 - Recent CQs: dedupe per callsign, age, SNR, Δt/Δf, mode marker, message, DXCC label from Big CTY `cty.dat`, TTL (`--cq-ttl`, default 600 s, 0 = never), logged-today suppression.
 - Auto-Reply (type 4) when a queued station is decoded calling CQ/QRZ; levers for CQ directives (DX, POTA, …) with weights that outrank the callsign queue.
 - Callback mode: station calls us → pick up and stay until QSO Logged (TX-turn timeout exempt).
 - TX-turn watchdog (1/3/5) → Halt Tx; Skip current; Halt Tx + disarm.
-- Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 4: `worked` + `worked_days`) — cross-restart persistence added 2026-11-30; **ADIF load added 2026-12-01** with once-per-UTC-day-per-band dedupe via `worked_days` key `(call, band, YYYY-MM-DD)`; `--call-b4` allows re-calling today.
+- Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 5: per-band queues + `worked` + `worked_days`) — cross-restart persistence added 2026-11-30; **ADIF load added 2026-12-01** with once-per-UTC-day-per-band dedupe via `worked_days` key `(call, band, YYYY-MM-DD)`; `--call-b4` allows re-calling today.
 - **Band / mode watch (added 2026-11-30):** `--bands` (e.g. `20m,40m`) and `--modes` (e.g. `FT8,FT4`) gate auto-Reply and callbacks; default = all.
 - **ADIF worked-before (added 2026-12-01):** `--adif PATH` or auto-detect `*.adif`; `mark_worked()` enforces once-per-UTC-day-per-band; `parse_adif_records()` splits on `<EOR>`, fields `<TAG:LEN>VALUE`.
 
@@ -47,10 +47,10 @@ queued and heard calling CQ / QRZ.
 - All queue mutations happen under `q.lock`; UDP loop thread + HTTP thread share the queue.
 - `_busy_locked()`: transmitting, or tx_enabled && dx_call set (QSO in progress) → skip auto-Reply.
 - `_skip_ignore_dx` / `_skip_ignore_until`: after Skip/timeout, ignore leftover DX busy for ~45 s.
-- Priority: lever score = 1,000,000 + weight; queue score = 100,000 − list index; fresh window `PRIORITY_FRESH_S = 45` s for "higher priority CQ within window".
+- Priority: lever score = 1,000,000 + weight; queue score = 100,000 − list index **within the matching per-band/mode queue**; fresh window `PRIORITY_FRESH_S = 45` s for "higher priority CQ within window". Queue key = `(canon band, canon mode)`, `ANY` wildcard component; `_current_key_locked()` = currently tuned band + mode; `key_matches(stored, current)`.
 - Callback detection: `DIRECTED_RE` on message `TOCALL FROMCALL ...`; callback if tocall == WSJT-X de_call and fromcall != de (i.e., they're calling us).
 - Web UI: ThreadingHTTPServer on `--http` (default 127.0.0.1:8765); endpoints under `/api/...`; README rendered to HTML for help panel.
-- Stdin commands: add/del/rm/remove/up/down/clear/lever/unlever/arm/disarm/halt/skip/tx-turns/cq-ttl/status/quit.
+- Stdin commands: add/del/rm/remove/up/down/clear/lever/unlever/arm/disarm/halt/skip/tx-turns/cq-ttl/status/quit. Queue ops take `--band B --mode M`.
 - Worked-before day-dedupe: `mark_worked(call, band, mode, day)` keys on `(CALL, BAND, YYYY-MM-DD)` stored in `worked_days`; runtime (type-5) marks use current UTC day, ADIF marks use the record's QSO date. B4 check uses `_was_worked_today()`.
 - **Gotcha:** `q.lock` is a plain `threading.Lock` (NOT reentrant) — never call another `q.*` method that acquires the lock while holding it (e.g. don't call `_try_next_queued_cq()` inside `with q.lock:` in tests). This caused a self-test deadlock on 2026-12-01.
 
@@ -67,7 +67,7 @@ queued and heard calling CQ / QRZ.
 
 ## Roadmap / known gaps (expansion ideas)
 
-1. Per-band queues / band-scoped hunting (e.g. one queue per band).
+1. ~~Per-band queues / band-scoped hunting (e.g. one queue per band).~~ — **DONE**: one queue per `(band, mode)` key (state v5), `ANY/ANY` wildcard, legacy v4 migration; UI per-band sections; `band`/`mode` on add/remove/move/reorder/clear (stdin `--band/--mode`, HTTP `band`/`mode`, `DELETE /api/queue/<call>?band&mode`).
 2. ~~ADIF worked-before import from WSJT-X log dir (`--adif PATH`).~~ — **DONE (2026-12-01)**.
 3. FreeText (type 9) and REPLAY (type 7) handling.
 4. Wanted-list management UI beyond GridTracker alerts.
