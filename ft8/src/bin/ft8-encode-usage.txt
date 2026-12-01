@@ -1,0 +1,11 @@
+ft8-encode — synthesize an FT8/FT4 transmission WAV for a message
+
+Usage: ft8-encode <message> <output.wav> [options]
+
+Options:
+  --mode FT8|FT4     operating mode (default FT8)
+  --freq HZ          audio frequency of tone 0 (default 1500; WSJT-X convention)
+  --rate HZ          output sample rate (default 12000)
+
+Output is 16-bit PCM mono WAV; the waveform is GFSK-shaped with ramped
+edges and starts with 0.5 s of silence. Start on a UTC slot boundary.

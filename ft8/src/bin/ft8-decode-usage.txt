@@ -1,0 +1,14 @@
+ft8-decode — decode FT8/FT4 messages from a mono WAV file
+
+Usage: ft8-decode <input.wav> [options]
+
+Options:
+  --mode FT8|FT4        operating mode (default FT8)
+  --my-call CALL        your callsign; enables a-priori (AP) decoding
+  --depth N             decode depth 1-3 (default 2; 3 tries hardest)
+  --utc-seconds N       UTC seconds since midnight at audio start (default 0)
+  --freq-min HZ         ignore decodes below this audio frequency
+  --freq-max HZ         ignore decodes above this audio frequency
+
+The recording is split into consecutive slots (15 s FT8 / 7.5 s FT4),
+zero-padding the tail; output lines are `SNR_dB dt_s freq_Hz message [AP]`.
