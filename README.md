@@ -101,9 +101,10 @@ GridTracker2 has no "add to queue" button and no plugin API. Clicking a callsign
 python3 queue.py --self-test          # pack/unpack check, no radio
 ./run.sh                             # CachyOS path: fanout + queue (see above)
 python3 queue.py                      # multicast 224.0.0.73:2237, UI on 127.0.0.1:8765
+python3 queue.py --tui               # interactive terminal UI (curses), no web UI
 ```
 
-Open http://127.0.0.1:8765/ — add calls, then click **Arm**.
+Open http://127.0.0.1:8765/ — add calls, then click **Arm**. With `--tui`, add calls and press **a** to Arm in the terminal instead.
 
 Stdin commands: `add CALL`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `silence-timeout SECONDS`, `cq-ttl SECONDS`, `status`, `quit`.
 
@@ -123,6 +124,32 @@ Useful flags:
 | `--adif` | auto | WSJT-X ADIF log file(s) for worked-before (`--adif PATH` or auto-detect) |
 | `--multicast` | `224.0.0.73` | Multicast group; use `''` for unicast |
 | `--http` | `127.0.0.1:8765` | Web UI bind |
+| `--tui` | off | Run an interactive **terminal UI** (curses, stdlib only) instead of the stdin loop + web UI; no HTTP server is started |
+
+## Terminal UI (TUI)
+
+`python3 queue.py --tui` runs an interactive full-screen **terminal UI** (Python `curses`, stdlib only; needs a real terminal — `TERM` set, not a dumb pipe). It mirrors the Web UI on the same `CallQueue` state machine; no HTTP server is started. All protocol behaviour, persistence, band/mode watch, worked-before, and CQ levers are identical. (Unicast path example: `python3 queue.py --multicast '' --port 2239 --tui`.)
+
+Layout: header (ARMED / disarmed + active station + TX-turn count; live radio line: band, mode, dial freq, your call, Tx enabled, TRANSMITTING, DX, special op; TX turns + CQ TTL + packet source), **QUEUE**, **RECENT CQS**, **CQ LEVERS**, **LOG**, and a 2-line footer (status + key hints / input).
+
+Keys (press `?` for in-app help):
+
+| Key | Action |
+|-----|--------|
+| `q` / `Q` | quit |
+| `a` | toggle **Arm** / disarm |
+| `h` | **Halt Tx + disarm** |
+| `s` | **Skip current** |
+| `n` | **add call form** — `call` + `note`; `Tab` switches field; `Enter` adds; `Esc` cancels |
+| `:` | **command line** — the same commands as stdin (`add CALL`, `del CALL`, `up CALL`, `down CALL`, `clear`, `lever TAG [WEIGHT]`, `unlever TAG`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `cq-ttl SECONDS`, `status`, `quit`); `Enter` runs, `Esc` cancels |
+| `1` / `3` / `5` | set **TX turns** |
+| `Tab` / `Shift-Tab` | cycle focus pane (QUEUE / RECENT CQS) |
+| `?` | toggle help overlay (`Esc`/`?` closes) |
+
+In the **QUEUE** pane (focus): `Up`/`k`, `Down`/`j` select; `[` move selected up; `]` move selected down; `x` / `Delete` remove; `C` clear queue (confirm `y`).
+In the **RECENT CQS** pane (focus): `Up`/`k`, `Down`/`j` select; `Enter` add selected call to the queue.
+
+CQ priority levers are managed with `:lever TAG WEIGHT` / `:unlever TAG`. The terminal is restored on exit; `Ctrl-C` also exits.
 
 ## Web UI
 
