@@ -2702,6 +2702,66 @@ def self_test() -> None:
     assert tui_mod.fmt_age(75) == "1m 15s" and tui_mod.fmt_age(5) == "5s"
     assert tui_mod.mode_label("~") == "FT8"
 
+    # CQ TTL 0 = never (not "nevers"); None = never
+    snap_ttl0 = dict(snap); snap_ttl0["cq_ttl"] = 0
+    t0 = "\n".join(tui_mod.render_lines(snap_ttl0, 80, 24, st))
+    assert "CQ TTL never" in t0 and "nevers" not in t0
+    snap_ttlN = dict(snap); snap_ttlN["cq_ttl"] = None
+    assert "CQ TTL never" in "\n".join(tui_mod.render_lines(snap_ttlN, 80, 24, st))
+    assert "CQ TTL 600s" in joined
+
+    # exactly-height contract, incl. H < 2 and help mode
+    for H in (0, 1, 2, 3, 5):
+        out = tui_mod.render_lines(snap, 80, H, st)
+        assert len(out) == max(1, H), (H, len(out))
+        assert all(len(l) <= 80 for l in out)
+    assert len(tui_mod.render_lines(snap, 80, 24, tui_mod.TUIState(help=True))) == 24
+
+    # scrolling/windowing: long lists cannot truncate later sections; selection rendered
+    big_q = [{"call": f"W{i}AAA", "note": "", "attempts": 0, "added": 0.0} for i in range(50)]
+    big_c = [
+        {"call": f"K{i}XYZ", "dir": "", "grid": "", "snr": -5, "dt": 0.1, "df": 1000,
+         "mode": "~", "time": 0, "low_confidence": False, "message": f"CQ K{i}XYZ",
+         "t": time.time(), "age_s": i, "queued": False, "lever_weight": None, "lever_tag": None}
+        for i in range(50)
+    ]
+    big = dict(snap); big["queue"] = big_q; big["recent_cqs"] = big_c
+    sel_q = tui_mod.TUIState(pane=tui_mod.PANE_QUEUE, queue_sel=49)
+    out = "\n".join(tui_mod.render_lines(big, 80, 24, sel_q))
+    assert "W49AAA" in out                       # selected last item is rendered
+    assert "RECENT CQS" in out and "CQ LEVERS" in out and "LOG" in out  # later sections not truncated
+    assert len(tui_mod.render_lines(big, 80, 24, sel_q)) == 24
+    sel_c = tui_mod.TUIState(pane=tui_mod.PANE_CQS, cq_sel=49)
+    outc = "\n".join(tui_mod.render_lines(big, 80, 24, sel_c))
+    assert "K49XYZ" in outc and "CQ LEVERS" in outc
+    # narrow width still truncates per line, no overflow
+    narrow = tui_mod.render_lines(big, 20, 24, sel_q)
+    assert len(narrow) == 24 and all(len(l) <= 20 for l in narrow)
+
+    # _handle_input: ':' command line reuses apply_command; ':status' readable; Esc resets
+    qx = CallQueue(cq_ttl=600); qx.echo = False
+    st_in = tui_mod.TUIState(input_mode="cmd", input_buffer="add W1ABC")
+    tui_mod._handle_input(qx, st_in, 10, apply_command, threading.Event())
+    assert any(i.call == "W1ABC" for i in qx.queue) and st_in.input_mode == ""
+    st_status = tui_mod.TUIState(input_mode="cmd", input_buffer="status")
+    tui_mod._handle_input(qx, st_status, 10, apply_command, threading.Event())
+    assert st_status.status_msg and not st_status.status_msg.startswith("{")
+    assert ("ARMED" in st_status.status_msg or "disarmed" in st_status.status_msg)
+    st_form = tui_mod.TUIState(input_mode="form", form_call="W1", form_note="n", form_field=1)
+    tui_mod._handle_input(qx, st_form, tui_mod.KEY_ESC, apply_command, threading.Event())
+    assert st_form.input_mode == "" and st_form.form_field == 0 and st_form.form_call == ""
+
+    # _draw on a fake screen (curses-independent); no crash, writes lines
+    class _FakeScreen:
+        def __init__(self, h, w): self.h = h; self.w = w; self.writes = []; self.erased = False
+        def erase(self): self.erased = True
+        def getmaxyx(self): return (self.h, self.w)
+        def addnstr(self, y, x, s, n): self.writes.append((y, s[:n]))
+        def refresh(self): pass
+    fake = _FakeScreen(24, 80)
+    tui_mod._draw(fake, snap, st)
+    assert fake.erased and fake.writes
+
     print("self-test ok")
 
 
@@ -2883,7 +2943,7 @@ def main() -> int:
 
         tui_error: Optional[BaseException] = None
         try:
-            tui_mod.run_tui(q, sock, stop, apply_command)
+            tui_mod.run_tui(q, stop, apply_command)
         except KeyboardInterrupt:
             pass
         except Exception as exc:  # noqa: BLE001 — restore happens in curses.wrapper

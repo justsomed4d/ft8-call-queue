@@ -139,20 +139,35 @@ def fmt_freq(hz: Any) -> str:
 
 
 def mode_label(mode: Any) -> str:
-    m = (mode or "").strip()
+    m = (mode or "").strip().upper()
     return _MODE_NAMES.get(m, m)
 
 
+def _window(items: list, sel: int, max_rows: int) -> tuple[list, int]:
+    """Return (visible_slice, start_index), windowed around `sel`."""
+    n = len(items)
+    if max_rows <= 0 or n == 0:
+        return ([], 0)
+    sel = _clamp(sel, 0, n - 1)
+    start = _clamp(sel - max_rows // 2, 0, max(0, n - max_rows))
+    return (items[start:start + max_rows], start)
+
+
 def render_lines(snap: dict, width: int, height: int, state: TUIState) -> list[str]:
-    """Render a full snapshot to exactly `height` lines of <= `width` chars."""
+    """Render a full snapshot to **exactly `height` lines** of <= `width` chars.
+
+    QUEUE and RECENT CQS are bounded + windowed around the selection so a long
+    list cannot silently truncate later sections or push the footer off-screen;
+    selection always points at a rendered row. Works for any H>=1, W>=1.
+    """
     W = max(1, int(width))
     H = max(1, int(height))
 
     if state.help:
-        body = [trunc(l, W) for l in HELP_LINES]
-        body = body[: max(0, H)]
+        # help overlay replaces the body; no footer; exactly H lines
+        body = [trunc(l, W) for l in HELP_LINES][:H]
         body += [""] * (H - len(body))
-        return body
+        return body[:H]
 
     st = snap.get("status") or {}
     armed = bool(snap.get("armed"))
@@ -161,10 +176,7 @@ def render_lines(snap: dict, width: int, height: int, state: TUIState) -> list[s
     cap = int(snap.get("timeout_cycles") or 3)
 
     # ---- header ----
-    if armed:
-        state_txt = "ARMED"
-    else:
-        state_txt = "disarmed"
+    state_txt = "ARMED" if armed else "disarmed"
     if active:
         if snap.get("heard_reply"):
             state_txt += f" · QSO with {active} (callback — until logged)"
@@ -187,22 +199,56 @@ def render_lines(snap: dict, width: int, height: int, state: TUIState) -> list[s
     ident = snap.get("ident")
     src = f"src {ident} {peer[0]}:{peer[1]}" if peer else f"src {ident or 'WSJT-X'} (no packets yet)"
     ttl = snap.get("cq_ttl")
-    meta = f"TX turns {cap} · CQ TTL {ttl if ttl else 'never'}s · {src}"
+    ttl_txt = f"{ttl}s" if ttl else "never"  # 0 = never; None = never
+    meta = f"TX turns {cap} · CQ TTL {ttl_txt} · {src}"
 
-    pre: list[str] = [title, radio, meta, "-" * W]
+    header = [title, radio, meta, "-" * W]
 
-    # ---- QUEUE ----
+    footer_height = 2
+    body_height = max(0, H - len(header) - footer_height)
+
     queue = snap.get("queue") or []
     n_q = len(queue)
     qsel = _clamp(state.queue_sel, 0, max(0, n_q - 1))
+    cqs = snap.get("recent_cqs") or []
+    n_c = len(cqs)
+    csel = _clamp(state.cq_sel, 0, max(0, n_c - 1))
+    queued_calls = {q.get("call") for q in queue}
+    active_call = active
+
     q_focus = " [focus]" if state.pane == PANE_QUEUE else ""
-    pre.append(f"QUEUE ({n_q}){q_focus}   [n] add · [x] del · [ ] reorder · [C] clear")
+    c_focus = " [focus]" if state.pane == PANE_CQS else ""
+
+    # fixed non-list lines: QUEUE header, CQS header, LEVERS, LOG header
+    reserve = 4
+    lists_budget = max(0, body_height - reserve)
+    q_budget = lists_budget // 2
+    c_budget = lists_budget - q_budget
+    q_rows = min(n_q, q_budget)
+    c_rows = min(n_c, c_budget)
+    # hand unused list slots to the other list
+    if n_q < q_budget:
+        c_rows = min(n_c, c_budget + (q_budget - q_rows))
+    if n_c < c_budget:
+        q_rows = min(n_q, q_budget + (c_budget - c_rows))
+    q_rows = min(q_rows, max(0, body_height))   # safety
+    c_rows = min(c_rows, max(0, body_height))
+
+    body: list[str] = []
+
+    # ---- QUEUE (windowed, bounded) ----
+    q_visible, q_start = _window(queue, qsel, q_rows)
+    q_hdr = f"QUEUE ({n_q}){q_focus}   [n] add · [x] del · [ ] reorder · [C] clear"
+    if q_rows and n_q > q_rows:
+        q_hdr += f"   showing {q_start + 1}-{q_start + len(q_visible)}"
+    body.append(q_hdr)
     if not queue:
-        pre.append("    empty — press n to add a callsign")
+        body.append("    empty — press n to add a callsign")
     else:
-        for i, item in enumerate(queue):
+        for off, item in enumerate(q_visible):
+            i = q_start + off
             marker = ">" if (state.pane == PANE_QUEUE and i == qsel) else " "
-            star = "*" if (active and item.get("call") == active) else " "
+            star = "*" if (active_call and item.get("call") == active_call) else " "
             call = item.get("call", "")
             note = item.get("note") or ""
             attempts = int(item.get("attempts") or 0)
@@ -210,20 +256,19 @@ def render_lines(snap: dict, width: int, height: int, state: TUIState) -> list[s
             if note:
                 row += f"  {note}"
             row += f"   ({attempts} attempt{'s' if attempts != 1 else ''})"
-            pre.append(row)
-    pre.append("-" * W)
+            body.append(row)
 
-    # ---- RECENT CQS ----
-    cqs = snap.get("recent_cqs") or []
-    n_c = len(cqs)
-    csel = _clamp(state.cq_sel, 0, max(0, n_c - 1))
-    c_focus = " [focus]" if state.pane == PANE_CQS else ""
-    pre.append(f"RECENT CQS ({n_c}){c_focus}   [Enter] add to queue")
+    # ---- RECENT CQS (windowed, bounded) ----
+    c_visible, c_start = _window(cqs, csel, c_rows)
+    c_hdr = f"RECENT CQS ({n_c}){c_focus}   [Enter] add to queue"
+    if c_rows and n_c > c_rows:
+        c_hdr += f"   showing {c_start + 1}-{c_start + len(c_visible)}"
+    body.append(c_hdr)
     if not cqs:
-        pre.append("    none yet — waiting for CQ/QRZ decodes")
+        body.append("    none yet — waiting for CQ/QRZ decodes")
     else:
-        queued_calls = {q.get("call") for q in queue}
-        for i, e in enumerate(cqs):
+        for off, e in enumerate(c_visible):
+            i = c_start + off
             marker = ">" if (state.pane == PANE_CQS and i == csel) else " "
             call = e.get("call", "")
             bits = [f" {marker} {call}", fmt_age(e.get("age_s")), f"snr {e.get('snr')}",
@@ -238,8 +283,7 @@ def render_lines(snap: dict, width: int, height: int, state: TUIState) -> list[s
             lever = e.get("lever_tag")
             if lever:
                 row += f"  lever {lever}:{e.get('lever_weight')}"
-            pre.append(row)
-    pre.append("-" * W)
+            body.append(row)
 
     # ---- CQ levers ----
     levers = snap.get("cq_levers") or []
@@ -247,26 +291,23 @@ def render_lines(snap: dict, width: int, height: int, state: TUIState) -> list[s
         lev_txt = " ".join(f"{lv.get('tag')}={lv.get('weight')}" for lv in levers)
     else:
         lev_txt = "none (':lever TAG WEIGHT' to add; levers outrank the callsign queue)"
-    pre.append(f"CQ LEVERS: {lev_txt}")
-    pre.append("-" * W)
+    body.append(f"CQ LEVERS: {lev_txt}")
 
-    # ---- LOG (fills remaining space) ----
-    footer_height = 2
-    log_header = "LOG"
-    reserve = len(pre) + 1 + footer_height + 1  # log header + sep
-    log_rows = max(0, H - reserve)
-    pre.append(log_header)
+    # ---- LOG (bounded, fills remaining space) ----
+    body.append("LOG")
     log = snap.get("log") or []
+    log_rows = max(0, body_height - len(body))
     tail = log[-log_rows:] if log_rows else []
-    body = pre + [f"  {l}" for l in tail]
-    body.append("-" * W)
+    body.extend(f"  {l}" for l in tail)
 
-    # ---- truncate / pad body, then 2-line footer ----
-    body_height = max(0, H - footer_height)
+    # ---- truncate/pad body to body_height, exactly-2-line footer; total == H ----
     body = [trunc(l, W) for l in body][:body_height]
     body += [""] * (body_height - len(body))
     footer = render_footer(state, snap, W)
-    return body + footer
+    out = (header + body + footer)
+    out = [trunc(l, W) for l in out][:H]
+    out += [""] * (H - len(out))
+    return out[:H]
 
 
 def render_footer(state: TUIState, snap: dict, width: int) -> list[str]:
@@ -314,7 +355,7 @@ def _read_key(stdscr: Any) -> int:
         return -1
 
 
-def run_tui(q: Any, sock: Any, stop: Any, apply_command: ApplyCommand) -> None:
+def run_tui(q: Any, stop: Any, apply_command: ApplyCommand) -> None:
     """Run the interactive curses TUI until quit. Restores the terminal on exit."""
     locale.setlocale(locale.LC_ALL, "")
 
@@ -429,7 +470,8 @@ def handle_key(q: Any, state: TUIState, ch: int, apply_command: ApplyCommand, st
             call = _selected_call(snap.get("queue") or [], state.queue_sel)
             if call:
                 state.status_msg = q.remove(call)
-                state.queue_sel = _clamp(state.queue_sel, 0, max(0, len(snap.get("queue") or []) - 2))
+                n_after = len(q.snapshot().get("queue") or [])  # post-removal
+                state.queue_sel = _clamp(state.queue_sel, 0, max(0, n_after - 1))
             return
         if ch == ord("["):
             call = _selected_call(snap.get("queue") or [], state.queue_sel)
@@ -469,12 +511,27 @@ def _selected_call(queue: list, sel: int) -> Optional[str]:
     return queue[_clamp(sel, 0, len(queue) - 1)].get("call")
 
 
+def _short_status(snap: dict) -> str:
+    st = snap.get("status") or {}
+    parts = [
+        "ARMED" if snap.get("armed") else "disarmed",
+        (st.get("band") or "?") + (" " + str(st.get("mode")) if st.get("mode") else ""),
+        ("active " + str(snap["active"])) if snap.get("active") else "no active",
+        f"queue {len(snap.get('queue') or [])}",
+        f"cqs {len(snap.get('recent_cqs') or [])}",
+        f"turns {snap.get('timeout_cycles')}",
+        f"ttl {snap.get('cq_ttl') if snap.get('cq_ttl') else 'never'}",
+    ]
+    return " · ".join(p for p in parts if p)
+
+
 def _handle_input(q: Any, state: TUIState, ch: int, apply_command: ApplyCommand, stop: Any) -> None:
     if ch == KEY_ESC:
         state.input_mode = ""
         state.input_buffer = ""
         state.form_call = ""
         state.form_note = ""
+        state.form_field = 0
         return
 
     if state.input_mode == "cmd":
@@ -482,8 +539,13 @@ def _handle_input(q: Any, state: TUIState, ch: int, apply_command: ApplyCommand,
             text = state.input_buffer
             state.input_mode = ""
             state.input_buffer = ""
+            # ':status' — JSON in a 2-line footer is unreadable; show a compact
+            # summary. Full snapshot is already rendered in the panes + stdin.
+            if text.strip().lower() == "status":
+                state.status_msg = _short_status(q.snapshot())
+                return
             msg, quit_now = apply_command(q, text)
-            if msg:
+            if msg is not None:
                 state.status_msg = msg
             if quit_now:
                 state.quit = True
