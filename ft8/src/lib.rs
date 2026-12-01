@@ -232,7 +232,8 @@ impl Session {
     /// edges; it includes a leading 0.5 s of silence (nominal slot start)
     /// before the signal. Returns [`EncodeError`] if `sample_rate == 0`,
     /// `freq_hz` is not finite, the message cannot be packed, **or the
-    /// upstream packer panics** (converted, never propagated).
+    /// upstream packer panics** (converted, never propagated); `freq_hz`
+    /// negative or non-finite; `sample_rate == 0`.
     ///
     /// **Packing caveats (honest):** `ft8-engine`'s `pack77` currently
     /// *falls back to 13-char free text* for unrecognized/over-long messages
@@ -257,6 +258,11 @@ impl Session {
         if !freq_hz.is_finite() {
             return Err(EncodeError::Message(format!(
                 "freq_hz must be finite, got {freq_hz}"
+            )));
+        }
+        if freq_hz < 0.0 {
+            return Err(EncodeError::Message(format!(
+                "freq_hz must be >= 0, got {freq_hz}"
             )));
         }
 
