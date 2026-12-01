@@ -77,6 +77,12 @@ SPECIAL_OP = {
     8: "ARRL DIGI",
 }
 
+
+def normalize_mode(mode: Optional[str]) -> str:
+    """Canonical mode name for a Band Activity marker ('~') or a name ('FT8')."""
+    key = (mode or "").strip().upper()
+    return MODE_MARKERS.get(key, key)
+
 CALL_RE = re.compile(
     r"^[A-Z0-9]{1,3}[0-9][A-Z0-9]{0,4}(?:/[A-Z0-9]+){0,2}$",
     re.IGNORECASE,
@@ -631,6 +637,8 @@ class CallQueue:
         cq_ttl: int = 600,
         cty: Optional[CtyDB] = None,
         state_path: Optional[Path] = None,
+        bands: Optional[set[str]] = None,
+        modes: Optional[set[str]] = None,
     ):
         self.lock = threading.Lock()
         self.queue: list[QueueItem] = []
@@ -643,6 +651,19 @@ class CallQueue:
         self.cty = cty
         self.state_path = Path(state_path) if state_path else None
         self.worked: set[tuple[str, str, str]] = set()  # (call, band, mode)
+        # Band / mode watch for auto-Reply (None = answer on any band / mode).
+        self.watch_bands: Optional[frozenset[str]] = None
+        self.watch_modes: Optional[frozenset[str]] = None
+        if bands is not None:
+            bset = frozenset(
+                b.strip().upper() for b in bands if b and b.strip()
+            )
+            self.watch_bands = bset or None
+        if modes is not None:
+            mset = frozenset(
+                normalize_mode(m) for m in modes if m and m.strip()
+            )
+            self.watch_modes = mset or None
         self.logged_today: set[str] = set()  # callsigns logged this UTC day
         self.logged_day: str = time.strftime("%Y-%m-%d", time.gmtime())
         self.status: dict[str, Any] = {}
@@ -675,7 +696,7 @@ class CallQueue:
         if not self.state_path:
             return
         data = {
-            "version": 2,
+            "version": 3,
             "queue": [
                 {
                     "call": i.call,
@@ -688,6 +709,7 @@ class CallQueue:
             "cq_levers": [
                 {"tag": lev.tag, "weight": lev.weight} for lev in self.cq_levers
             ],
+            "worked": [list(k) for k in sorted(self.worked)],
         }
         path = self.state_path
         try:
@@ -758,9 +780,21 @@ class CallQueue:
                     )
                 )
         levers = self._parse_levers(data.get("cq_levers"))
+        loaded_worked: Optional[set[tuple[str, str, str]]] = None
+        if isinstance(data.get("worked"), list):
+            loaded_worked = set()
+            for row in data.get("worked"):
+                if not isinstance(row, (list, tuple)) or len(row) < 3:
+                    continue
+                call = str(row[0] or "").strip().upper()
+                if not call:
+                    continue
+                loaded_worked.add((call, str(row[1] or ""), str(row[2] or "")))
         with self.lock:
             self.queue = restored
             self.cq_levers = levers
+            if loaded_worked is not None:
+                self.worked = loaded_worked
             n = len(self.queue)
             n_lev = len(self.cq_levers)
         if n:
@@ -1133,6 +1167,22 @@ class CallQueue:
         self._skip_ignore_until = time.time() + 45.0
         self._save_locked()
 
+    def _band_allowed(self, band: str) -> bool:
+        """True if `band` (e.g. '20m') is inside the operator's watch list."""
+        if not self.watch_bands:
+            return True
+        return (band or "").strip().upper() in self.watch_bands
+
+    def _mode_allowed(self, mode: Optional[str]) -> bool:
+        """True if `mode` (marker '~' or name 'FT8') is inside the watch list."""
+        if not self.watch_modes:
+            return True
+        return normalize_mode(mode) in self.watch_modes
+
+    def _watch_ok(self, band: str, mode: Optional[str]) -> bool:
+        """Band + mode watch gate for auto-Reply and callbacks."""
+        return self._band_allowed(band) and self._mode_allowed(mode)
+
     def _busy_locked(self) -> bool:
         st = self.status
         if st.get("transmitting"):
@@ -1161,18 +1211,23 @@ class CallQueue:
             special = self.status.get("special_op") or 0
             if special in (6, 7):
                 return
-            now = time.time()
-            fresh = [
-                e
-                for e in self.recent_cqs
-                if now - float(e["t"]) <= PRIORITY_FRESH_S
-                and e.get("message")
-                and e.get("mode")
-            ]
-            if not fresh:
-                return
             band = hz_to_band(self.status["dial_freq"]) if self.status.get("dial_freq") else ""
             mode_name = (self.status.get("mode") or "").upper()
+            now = time.time()
+            fresh: list[dict[str, Any]] = []
+            for e in self.recent_cqs:
+                if now - float(e["t"]) > PRIORITY_FRESH_S:
+                    continue
+                if not e.get("message") or not e.get("mode"):
+                    continue
+                if not self._band_allowed(band):
+                    # Outside the operator's band watch — never answer CQ on it.
+                    return
+                if not self._mode_allowed(e.get("mode")):
+                    continue
+                fresh.append(e)
+            if not fresh:
+                return
             self._roll_logged_day_locked()
             ranked: list[tuple[int, dict[str, Any]]] = []
             for e in fresh:
@@ -1363,7 +1418,7 @@ class CallQueue:
             special = st.get("special_op") or 0
 
             # --- Callback: station calling us — pick up and finish the QSO ---
-            if callback_from and special not in (6, 7):
+            if callback_from and special not in (6, 7) and self._watch_ok(band, dec.get("mode")):
                 if self.active and self.active != callback_from:
                     pass  # already driving another QSO
                 elif self._busy_locked() and (st.get("dx_call") or "").upper() not in (
@@ -1435,7 +1490,7 @@ class CallQueue:
                                 )
                                 snap = self._make_snap_locked(ident, dec, msg)
                                 highlight_call = target
-                    else:
+                    elif self._watch_ok(band, dec.get("mode")):
                         blocker = self._higher_priority_fresh_locked(target, dir_str)
                         if not blocker:
                             self.active = target
@@ -2333,6 +2388,88 @@ def self_test() -> None:
         assert q2.snapshot()["recent_cqs"][0]["label"] == "Alaska"
     else:
         print("cty.dat not found — skipped CTY assertions")
+
+    # Band / mode watch filters.
+    qw = CallQueue(cq_ttl=600, bands={"20M"}, modes={"FT8"})
+    assert qw._band_allowed("20m") is True
+    assert qw._band_allowed("40m") is False
+    assert qw._mode_allowed("~") is True
+    assert qw._mode_allowed("FT8") is True
+    assert qw._mode_allowed("+") is False
+    assert qw._mode_allowed("FT4") is False
+    qw_all = CallQueue(cq_ttl=600)
+    assert qw_all._band_allowed("20m") is True
+    assert qw_all._mode_allowed("~") is True
+    assert qw_all._watch_ok("20m", "~") is True
+    assert qw_all._watch_ok("20m", None) is True
+
+    # Hunt honours the band/mode watch.
+    qh = CallQueue(cq_ttl=600, bands={"20M"}, modes={"FT8"})
+    qh.add("W1ABC")
+    qh.arm(True)
+    qh.status = {
+        "dial_freq": 14_200_000,
+        "mode": "FT8",
+        "special_op": 0,
+        "transmitting": False,
+        "tx_enabled": False,
+        "dx_call": "",
+    }
+    qh.recent_cqs = [
+        {
+            "call": "W1ABC",
+            "dir": "",
+            "snr": -9,
+            "df": 1000,
+            "mode": "~",
+            "time": 123,
+            "low_confidence": False,
+            "message": "CQ W1ABC FN42",
+            "t": time.time(),
+        },
+    ]
+    qh._try_next_queued_cq()
+    assert qh.active == "W1ABC"
+    assert qh.heard_reply is False
+    assert qh.cycles_on_active == 0
+    qh_off = CallQueue(cq_ttl=600, bands={"40M"}, modes={"FT8"})
+    qh_off.add("W1ABC")
+    qh_off.arm(True)
+    qh_off.status = {
+        "dial_freq": 14_200_000,
+        "mode": "FT8",
+        "special_op": 0,
+        "transmitting": False,
+        "tx_enabled": False,
+        "dx_call": "",
+    }
+    qh_off.recent_cqs = [
+        {
+            "call": "W1ABC",
+            "dir": "",
+            "snr": -9,
+            "df": 1000,
+            "mode": "~",
+            "time": 123,
+            "low_confidence": False,
+            "message": "CQ W1ABC FN42",
+            "t": time.time(),
+        },
+    ]
+    qh_off._try_next_queued_cq()
+    assert qh_off.active is None
+
+    # Worked-before persists across restarts.
+    with tempfile.TemporaryDirectory() as td2:
+        st2 = Path(td2) / "queue.json"
+        q7 = CallQueue(state_path=st2, skip_b4=False)
+        q7.arm(True)
+        q7.worked.add(("W1ABC", "20m", "FT8"))
+        q7._save_locked()
+        q8 = CallQueue(state_path=st2, skip_b4=False)
+        assert q8.load_state() == 0
+        assert ("W1ABC", "20m", "FT8") in q8.worked
+
     print("self-test ok")
 
 
@@ -2418,6 +2555,16 @@ def main() -> int:
     )
     p.add_argument("--call-b4", action="store_true", help="allow calling stations already logged this session")
     p.add_argument(
+        "--bands",
+        default="",
+        help="comma-separated band watch list for auto-Reply, e.g. '20m,40m' (default: all bands)",
+    )
+    p.add_argument(
+        "--modes",
+        default="",
+        help="comma-separated mode watch list for auto-Reply, e.g. 'FT8,FT4' (default: all modes)",
+    )
+    p.add_argument(
         "--cty",
         default="",
         help="path to Big CTY cty.dat (default: ~/.local/share/WSJT-X/cty.dat or /usr/share/wsjtx/cty.dat)",
@@ -2447,6 +2594,8 @@ def main() -> int:
         cq_ttl=args.cq_ttl,
         cty=cty,
         state_path=state_path,
+        bands=set(b for b in args.bands.split(",") if b and b.strip()) or None,
+        modes=set(m for m in args.modes.split(",") if m and m.strip()) or None,
     )
     q.load_state()
     sock = open_socket(args.bind, args.port, multicast)

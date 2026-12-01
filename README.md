@@ -9,6 +9,7 @@ Also built in:
 - **Callback** — if a station calls you back, pick up the exchange and stay until it is logged.
 - **Saved queue** — the queue is written to disk and restored if the companion restarts.
 - **Clear queue** — one-click / `clear` command to empty the list.
+- **Band / mode watch** — answer only on the bands / modes you actually monitor (`--bands 20m,40m`, `--modes FT8,FT4`; default: all). Applies to auto-Reply and callbacks.
 
 This is a skeleton you can run and extend. It is **not** a GridTracker plugin; GridTracker2 has no extension API. It also does **not** start a QSO unless you turn **Arm** on.
 
@@ -111,10 +112,12 @@ Useful flags:
 |------|---------|---------|
 | `--timeout-cycles` | `3` | Unanswered TX turns before Halt (UI offers 1 / 3 / 5) |
 | `--cq-ttl` | `600` | Drop a station from Recent CQs after N seconds without a CQ (`0` = never) |
-| `--call-b4` | off | Allow calling a station already logged this session / today UTC |
+| `--call-b4` | off | Allow calling a station already logged this session / today UTC (worked-before is persisted in the saved state) |
 | `--cty` | auto | Big CTY `cty.dat` for DXCC / CQ-zone labels (see below) |
 | `--state` | `~/.cache/ft8-call-queue/queue.json` | Persist queue across restarts |
 | `--no-state` | off | Do not load or save the queue |
+| `--bands` | off | Comma list of bands to auto-Reply on, e.g. `20m,40m` (default: all) |
+| `--modes` | off | Comma list of modes to auto-Reply on, e.g. `FT8,FT4` (default: all) |
 | `--multicast` | `224.0.0.73` | Multicast group; use `''` for unicast |
 | `--http` | `127.0.0.1:8765` | Web UI bind |
 
@@ -134,7 +137,7 @@ When Armed and a decode is directed at your callsign (`YOURCALL DXCALL …`), th
 
 ## Saved queue
 
-The callsign list (order, notes, attempt counts) is saved after every add / remove / move / clear / timeout / log to `~/.cache/ft8-call-queue/queue.json` by default (`--state PATH` to override). On the next start the companion reloads that file and logs `restored N queued call(s)`. **Arm** is not restored — you must Arm again after a restart. Use `--no-state` to disable load and save.
+The callsign list (order, notes, attempt counts) is saved after every add / remove / move / clear / timeout / log to `~/.cache/ft8-call-queue/queue.json` by default (`--state PATH` to override). On the next start the companion reloads that file and logs `restored N queued call(s)`. The saved state file (version 3) also persists the **worked-before** set, so "already worked today" suppression survives restarts. **Arm** is not restored — you must Arm again after a restart. Use `--no-state` to disable load and save.
 
 ## DXCC / CQ-zone labels (`cty.dat`)
 

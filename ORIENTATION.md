@@ -1,0 +1,72 @@
+# FT8 Call Queue — Orientation / Handoff Notes
+
+Living document for future coding sessions. Purpose: get any agent (possibly a
+different model provider or session) productive quickly in this repo.
+
+## Project purpose
+
+Attended FT8 call-queue companion for **WSJT-X / JTDX / WS – Digital Mode Suite**
+that aids FT8 ops by auto-**Reply**ing (WSJT-X UDP type 4) to stations that are
+queued and heard calling CQ / QRZ.
+
+- Repo: `/home/trave/Documents/ft8-call-queue`
+- Owner: trave
+
+## Current capabilities (as of 2026-11-30 session)
+
+- Queue of wanted callsigns (add / del / up / down / reorder / clear), notes, attempt counts.
+- Recent CQs: dedupe per callsign, age, SNR, Δt/Δf, mode marker, message, DXCC label from Big CTY `cty.dat`, TTL (`--cq-ttl`, default 600 s, 0 = never), logged-today suppression.
+- Auto-Reply (type 4) when a queued station is decoded calling CQ/QRZ; levers for CQ directives (DX, POTA, …) with weights that outrank the callsign queue.
+- Callback mode: station calls us → pick up and stay until QSO Logged (TX-turn timeout exempt).
+- TX-turn watchdog (1/3/5) → Halt Tx; Skip current; Halt Tx + disarm.
+- Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 3) since the 2026-11-30 session added cross-restart persistence; `--call-b4` allows re-calling today.
+- **Band / mode watch (added 2026-11-30):** `--bands FT8-like-list` (e.g. `20m,40m`) and `--modes FT8,FT4` gate auto-Reply and callbacks; default = all.
+
+## Architecture
+
+- `queue.py` (~2500 lines, stdlib only) — protocol + state machine + HTTP UI + stdin loop.
+- `udp_fanout.py` — unicast fan-out for Linux/CachyOS multicast-loopback-broken setups; WSJT-X → 127.0.0.1:2237 → consumers :2238 (GridTracker) + :2239 (queue); Replies relayed back to WSJT-X source.
+- `run.sh` / `run-fg.sh` / `fix-wsjtx-udp-lo.sh` / `cr-alert.example.sh` — launch helpers and GridTracker alert hook example.
+- `README.md` — user docs; also rendered into the Web UI help panel via `readme_to_help_html()`.
+
+### WSJT-X UDP protocol (schema 3, Qt_5_4 QDataStream, big-endian)
+
+- MAGIC = `0xADBCCBDA`, SCHEMA = 3.
+- Types: HEARTBEAT 0, STATUS 1, DECODE 2, CLEAR 3, REPLY 4, QSO_LOGGED 5, CLOSE 6, REPLAY 7, HALT_TX 8, FREE_TEXT 9, HIGHLIGHT_CALLSIGN 13. Do not renumber.
+- Reply (4) field order: time (u32 ms since midnight), snr (i32), dt (f64), df (u32), mode (utf8), message (utf8), low_confidence (bool), modifiers (u8).
+- Mode must be a Band Activity marker: `~`=FT8, `+`=FT4, `#`=JT65, `@`=JT9, `:`=FST4/Q65, `&`=MSK144. Sending `"FT8"` is silently ignored by WSJT-X.
+- Reply modifiers: MOD_NONE 0, MOD_SHIFT 2, MOD_CTRL 4, MOD_ALT 8.
+- Status fields used: dial_freq (u64), mode, dx_call, report, tx_mode, tx_enabled, transmitting, decoding, rx_df, tx_df, de_call, de_grid, dx_grid, tx_watchdog, sub_mode, fast_mode, special_op (u8), optional freq_tol / tr_period / config_name / tx_message (4-byte length-prefixed utf8 each, if remaining).
+- Special ops: 0 NONE, 1 NA VHF, 2 EU VHF, 3 FIELD DAY, 4 RTTY RU, 5 WW DIGI, 6 FOX, 7 HOUND, 8 ARRL DIGI — Fox/Hound excluded from auto-Reply.
+- QSO Logged (5): QDateTime skip (u64 jd, u32 ms, u8 spec, i32 offset if 2 / tz if 3), dx_call, dx_grid, tx_freq (u64), mode, report_sent, report_rcvd.
+- Control messages go to source addr/port of last datagram from WSJT-X instance (`q.peer`).
+
+### Key design decisions / gotchas
+
+- All queue mutations happen under `q.lock`; UDP loop thread + HTTP thread share the queue.
+- `_busy_locked()`: transmitting, or tx_enabled && dx_call set (QSO in progress) → skip auto-Reply.
+- `_skip_ignore_dx` / `_skip_ignore_until`: after Skip/timeout, ignore leftover DX busy for ~45 s.
+- Priority: lever score = 1,000,000 + weight; queue score = 100,000 − list index; fresh window `PRIORITY_FRESH_S = 45` s for "higher priority CQ within window".
+- Callback detection: `DIRECTED_RE` on message `TOCALL FROMCALL ...`; callback if tocall == WSJT-X de_call and fromcall != de (i.e., they're calling us).
+- Web UI: ThreadingHTTPServer on `--http` (default 127.0.0.1:8765); endpoints under `/api/...`; README rendered to HTML for help panel.
+- Stdin commands: add/del/rm/remove/up/down/clear/lever/unlever/arm/disarm/halt/skip/tx-turns/cq-ttl/status/quit.
+
+### Operational gotchas (CachyOS / Linux)
+
+- WSJT-X Settings → Reporting: Accept UDP requests on; UDP Server multicast 224.0.0.73:2237 or unicast 127.0.0.1:2237; Outgoing interfaces often needs a real NIC (no `lo` row); saving Settings can write `UDPInterface=@Invalid()`.
+- Multicast via NIC may not loop back to local listeners on Linux — unicast fan-out is the reliable path.
+- GridTracker2 must receive on the same port; fanout relays Replies back to real WSJT-X source.
+
+### Testing
+
+- `python3 queue.py --self-test` — pack/unpack checks, queue logic, levers, callbacks, skip, state persistence, watch, worked set. Must pass before any protocol change is accepted.
+- `python3 -m py_compile queue.py udp_fanout.py`.
+
+## Roadmap / known gaps (expansion ideas)
+
+1. Per-band queues / band-scoped hunting (e.g. one queue per band).
+2. ADIF worked-before import from WSJT-X log dir (`--adif PATH`).
+3. FreeText (type 9) and REPLAY (type 7) handling.
+4. Wanted-list management UI beyond GridTracker alerts.
+5. SNR / confidence thresholds for auto-Reply; hunt rotation heuristics.
+6. Band / mode watch — **DONE (2026-11-30)**: `--bands`, `--modes`; persisted worked set (state v3).
