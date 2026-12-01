@@ -109,15 +109,26 @@ Issue #4 explicitly links `https://lib.rs/crates/ft8-engine` and
   `Mode::Ft8/Ft4`, `Ft8Error`. The LDPC matrices originate in WSJT-X
   (`ldpc_174_91_c_reordered_parity.f90`, `bpdecode174.f90`) as published
   protocol parameters. **Not clean-room** (repo name `wsjtr` = WSJT-X Rust).
-- **Message packing currently never fails**: `pack77` tries type-4,
-  CQ/DE/QRZ, Field Day, standard, RTTY-RU, EU-VHF, then **falls back to
-  `pack_free_text`** (13-char truncated free text); `Ft8Error` is defined
-  but not yet constructed, so `encode_message` returns `Ok`. The C FFI
-  `ft8_encode` returns `-1` only for null/invalid-UTF-8. **Callers needing
-  round-trip fidelity must validate messages themselves.** (We verified:
-  `"THIS IS DEFINITELY WAY TOO LONG…"` encodes and decodes back as
-  `THIS IS DEFIN`.) `pack_free_text` allowed chars are the FT8 set; unknown
-  chars are sanitized to space.
+- **Message packing currently never returns `Err`, but *can panic*:
+  `pack77` tries type-4, CQ/DE/QRZ, Field Day, standard, RTTY-RU, EU-VHF,
+  then **falls back to `pack_free_text`** (13-char truncated free text);
+  `Ft8Error` is defined but not yet constructed. **`pack_free_text`
+  truncates on a *byte* boundary (`String::truncate(13)`) after
+  `to_ascii_uppercase()`, which does NOT strip non-ASCII — valid UTF-8 like
+  `"😀😀😀😀"` (16 B) or `"AAAAAAAAAAAA\u{00E9}"` (14 B) panics
+  `is_char_boundary`.** (Verified.) The C FFI `ft8_encode` would return
+  `-1` only for null/invalid-UTF-8 (its own `catch` does not stop the
+  `pack77` panic). `pack_free_text` allowed chars are the FT8 set
+  (` 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?`, 42); unknown chars →
+  space; message uppercased + trimmed; over-long truncated to 13.
+  **Callers needing round-trip fidelity must validate.** Verified ASCII
+  case: `"THIS IS DEFINITELY WAY TOO LONG…"` → `THIS IS DEFIN`.
+  **Our `ft8-queue-engine` wrapper fixes this**: it strips non-ASCII before
+  calling, validates `sample_rate>0`/finite `freq_hz`, wraps the call in
+  `std::panic::catch_unwind`, and converts any upstream panic to
+  `EncodeError`; `#![forbid(unsafe_code)]`. `Ok` still ≠ faithful
+  round-trip. `Session::decode_window` returns empty on `sample_rate==0`
+  (upstream would divide-by-zero).
 - `jt9r`: FT8/FT4 decoder (`Decoder`, `DecoderParams`, `decode_multipass`,
   `decode_candidate*`, `SyncDetector`, `CandidateFinder`, `SubtractionOrder`
   (DecodeOrder/SnrDesc/SnrAsc/FreqAsc/Random), `Ft8Subtractor`,
@@ -204,12 +215,27 @@ links this Rust library would carry GPL-3.0 obligations, and **this
 repository currently has no top-level LICENSE**. Deciding the repo license is
 the maintainer's call; the MIT-licensed backends above are the alternative.
 
+**Safe wrapper / no panic:** `ft8-queue-engine` has
+`#![forbid(unsafe_code)]`, contains no `unsafe`, sanitizes non-ASCII,
+validates args, guards `sample_rate==0`, and `catch_unwind`s upstream
+packing; `decode_window` returns empty on `sample_rate==0`; `depth`
+clamped `1..=3` (CLI rejects out-of-range; `with_config` passthrough).
+**FT4 `decode_stream`:** slot UTC start is computed in seconds and
+**rounded to nearest integer** (not truncated); verified vs
+`jt9r::Sequence::from_utc_with_mode` `((utc*2)/15)%2` for FT4 (`7.5 s`
+slots → correct even/odd for A7). **Output format:** `SNR_dB dt_s
+freq_Hz message [AP]`; SNR dB/2500 Hz; `[AP:CQ]`/`[AP:mycall]`.
+
 **CLIs added:** `ft8-decode` (WAV → messages; FT8/FT4, `--my-call` AP,
 `--depth`, `--utc-seconds`, `--freq-min/max`; splits into slots, pads tail;
 strict mono WAV validation) and `ft8-encode` (message → 16-bit PCM WAV;
 `--mode`, `--freq`, `--rate`). We wrote a small strict WAV reader/writer
-(PCM 8/16/24/32 + float, mono-only) rather than pull in `hound`, though
-`jt9r::read_wav_mono_f32` exists.
+(PCM 8/16/24/32 + float32/64, **mono-only**, word-aligned pad/unknown
+chunks skipped, `WAVE_FORMAT_EXTENSIBLE`, **truncated chunk / oversized
+chunk size / trailing partial sample rejected**; float samples not
+NaN-sanitized; 16-bit PCM out) rather than pull in `hound`, though
+`jt9r::read_wav_mono_f32` exists. Output `SNR_dB dt_s freq_Hz message
+[AP]`; SNR dB/2500 Hz; `[AP:CQ]`/`[AP:mycall]`.
 
 **Verification performed here (synthetic, not off-air):** all tests above;
 plus **cross-implementation interop** with the independently-developed

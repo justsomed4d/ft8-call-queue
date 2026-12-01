@@ -9,6 +9,8 @@
 //!                      convention; typical 200-2950 for transmit)
 //!   --rate HZ          output sample rate (default 12000)
 //!
+//! Flags accept `--flag value` or `--flag=value`.
+//!
 //! Output is 16-bit PCM mono WAV. The waveform is GFSK-shaped with ramped
 //! envelope edges and starts with 0.5 s of silence (nominal slot start);
 //! keying the radio on the UTC slot boundary is left to the caller.
@@ -28,6 +30,14 @@ fn main() -> ExitCode {
     }
 }
 
+fn parse_mode(v: &str) -> Result<Mode, String> {
+    match v.to_ascii_uppercase().as_str() {
+        "FT8" => Ok(Mode::Ft8),
+        "FT4" => Ok(Mode::Ft4),
+        other => Err(format!("unknown mode '{other}' (FT8|FT4)")),
+    }
+}
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut positional: Vec<String> = Vec::new();
@@ -35,20 +45,22 @@ fn run() -> Result<(), String> {
     let mut freq_hz: f32 = 1500.0;
     let mut rate: u32 = 12_000;
 
-    while let Some(arg) = args.next() {
-        let mut take = |name: &str| -> Result<String, String> {
-            args.next()
-                .ok_or_else(|| format!("{name} requires a value"))
+    while let Some(raw) = args.next() {
+        // support both `--flag value` and `--flag=value`
+        let (name, inline) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (raw.clone(), None),
         };
-        match arg.as_str() {
-            "--mode" => {
-                let v = take("--mode")?;
-                mode = match v.to_ascii_uppercase().as_str() {
-                    "FT8" => Mode::Ft8,
-                    "FT4" => Mode::Ft4,
-                    other => return Err(format!("unknown mode '{other}' (FT8|FT4)")),
-                };
+        let mut take = |name: &str| -> Result<String, String> {
+            match &inline {
+                Some(v) => Ok(v.clone()),
+                None => args
+                    .next()
+                    .ok_or_else(|| format!("{name} requires a value")),
             }
+        };
+        match name.as_str() {
+            "--mode" => mode = parse_mode(&take("--mode")?)?,
             "--freq" => {
                 freq_hz = take("--freq")?
                     .parse()

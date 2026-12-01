@@ -11,4 +11,4 @@ Options:
   --freq-max HZ         ignore decodes above this audio frequency
 
 The recording is split into consecutive slots (15 s FT8 / 7.5 s FT4),
-zero-padding the tail; output lines are `SNR dt freq message [AP]`.
+zero-padding the tail; output lines are `SNR_dB dt_s freq_Hz message [AP]`.

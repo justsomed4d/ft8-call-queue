@@ -69,7 +69,18 @@ pub fn parse(data: &[u8]) -> Result<Wav, WavError> {
         let id = &data[pos..pos + 4];
         let size = u32le(&data[pos + 4..pos + 8]) as usize;
         let body_start = pos + 8;
-        let body_end = body_start.saturating_add(size).min(data.len());
+        // Strict: a chunk claiming more bytes than the file holds is a
+        // truncated/corrupt file, not something to silently clamp.
+        let body_end = body_start
+            .checked_add(size)
+            .ok_or_else(|| WavError::Format("chunk size overflow".into()))?;
+        if body_end > data.len() {
+            return Err(WavError::Format(format!(
+                "truncated chunk '{}': needs {size} bytes, {} remain",
+                String::from_utf8_lossy(id),
+                data.len().saturating_sub(body_start)
+            )));
+        }
         let body = &data[body_start..body_end];
         match id {
             b"fmt " => fmt_chunk = Some(body),
@@ -77,7 +88,7 @@ pub fn parse(data: &[u8]) -> Result<Wav, WavError> {
             _ => {} // skip unknown chunks (LIST, fact, cue, …)
         }
         // advance, honoring pad byte for odd sizes
-        pos = body_start + size + (size & 1);
+        pos = body_end + (size & 1);
     }
 
     let fmt = fmt_chunk.ok_or_else(|| WavError::Format("missing fmt chunk".into()))?;
@@ -109,6 +120,13 @@ pub fn parse(data: &[u8]) -> Result<Wav, WavError> {
     if bytes_per_sample == 0 {
         return Err(WavError::Format(format!(
             "unsupported bits per sample: {bits_per_sample}"
+        )));
+    }
+    // Strict: no trailing partial sample.
+    if samples.len() % bytes_per_sample != 0 {
+        return Err(WavError::Format(format!(
+            "data chunk length {} is not a multiple of {bytes_per_sample}",
+            samples.len()
         )));
     }
 
@@ -238,5 +256,18 @@ mod tests {
     #[test]
     fn rejects_non_wav() {
         assert!(parse(b"not a wav file at all").is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_chunk() {
+        let mut bytes = write_pcm16(12_000, &[0.0, 0.0, 0.0, 0.0]);
+        // claim a data chunk larger than the file, or chop the tail
+        let n = bytes.len();
+        bytes.truncate(n - 2); // drop half of the last sample
+        assert!(parse(&bytes).is_err(), "truncated data chunk must error");
+        let mut huge = write_pcm16(12_000, &[0.0, 0.0]);
+        let datalen = huge.len() - 44;
+        huge[40..44].copy_from_slice(&((datalen as u32 + 8).to_le_bytes())); // data size lies
+        assert!(parse(&huge).is_err(), "oversized chunk size must error");
     }
 }

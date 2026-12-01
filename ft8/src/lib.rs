@@ -14,6 +14,8 @@
 //! match. See `docs/FT8-RUST-REVIEW.md` in the repository root for a review
 //! of the available Rust FT8 libraries and the licensing trade-offs.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 
 pub mod wav;
@@ -63,8 +65,15 @@ impl fmt::Display for Decode {
 /// Error returned when a message cannot be encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
-    /// The message could not be packed into an FT8/FT4 payload
-    /// (unknown callsign form, message too long, unsupported type, …).
+    /// The message could not be packed into an FT8/FT4 payload, or the
+    /// call was invalid (`sample_rate == 0`, non-finite `freq_hz`), **or
+    /// the upstream packer panicked** (caught; see
+    /// [`Session::encode_message`]).
+    ///
+    /// NOTE: current `ft8-engine` `pack77` never returns `Err` — unknown
+    /// callsign forms and over-long messages **fall back to truncated
+    /// 13-char free text** — so this variant mainly signals our own
+    /// validation or a caught upstream panic, not "message rejected".
     Message(String),
 }
 
@@ -89,15 +98,18 @@ pub struct Session {
 
 impl Session {
     /// New FT8 session. `my_call`, if given, enables a-priori (AP) decoding
-    /// for your own callsign. `depth` is decode depth 1–3 (3 tries hardest).
+    /// for your own callsign. `depth` is decode depth 1–3 (3 tries hardest);
+    /// it is **clamped to `1..=3`** here (the CLI instead rejects out of
+    /// range); use [`Session::with_config`] for per-pass `pass_depths`.
     pub fn new(my_call: Option<&str>, depth: u8) -> Self {
         Self::with_mode(my_call, depth, Mode::Ft8)
     }
 
     /// New session for a specific mode (`Mode::Ft8` or `Mode::Ft4`).
+    /// `depth` clamped to `1..=3`.
     pub fn with_mode(my_call: Option<&str>, depth: u8, mode: Mode) -> Self {
         Self {
-            inner: ft8_engine::Ft8Session::with_mode(my_call, depth, mode),
+            inner: ft8_engine::Ft8Session::with_mode(my_call, depth.clamp(1, 3), mode),
             mode,
         }
     }
@@ -159,6 +171,10 @@ impl Session {
         sample_rate: u32,
         utc_seconds: u32,
     ) -> Vec<Decode> {
+        // A zero sample rate would divide-by-zero upstream; nothing to decode.
+        if sample_rate == 0 {
+            return Vec::new();
+        }
         self.inner
             .decode_window(audio, sample_rate, utc_seconds)
             .into_iter()
@@ -195,7 +211,13 @@ impl Session {
             let end = (start + slot_len).min(audio.len());
             let mut slot = audio[start..end].to_vec();
             slot.resize(slot_len, 0.0);
-            let utc = utc_seconds.saturating_add((slot_index as f32 * period) as u32);
+            // Slot start time in seconds; FT4 slots fall on half-second
+            // boundaries (7.5 s), and upstream takes integer UTC seconds.
+            // ROUND to nearest integer second — truncating would make every
+            // odd FT4 slot look "Even" for cross-slot (A7) tracking.
+            let utc = (utc_seconds as f32 + slot_index as f32 * period)
+                .round()
+                .max(0.0) as u32;
             out.extend(self.decode_window(&slot, sample_rate, utc));
             slot_index += 1;
             start += slot_len;
@@ -208,21 +230,52 @@ impl Session {
     /// The output is GFSK-shaped FT8/FT4 at audio offset `freq_hz` (tone-0
     /// frequency, WSJT-X convention) and `sample_rate`, with ramped envelope
     /// edges; it includes a leading 0.5 s of silence (nominal slot start)
-    /// before the signal. Returns [`EncodeError`] if the message cannot be
-    /// packed. **Note:** `ft8-engine`'s `pack77` currently *falls back to
-    /// 13-char free text* for unrecognized/over-long messages rather than
-    /// erroring (its `Ft8Error` is not yet constructed), so `Ok` does not
-    /// guarantee round-trip fidelity — validate messages yourself if that
-    /// matters.
+    /// before the signal. Returns [`EncodeError`] if `sample_rate == 0`,
+    /// `freq_hz` is not finite, the message cannot be packed, **or the
+    /// upstream packer panics** (converted, never propagated).
+    ///
+    /// **Packing caveats (honest):** `ft8-engine`'s `pack77` currently
+    /// *falls back to 13-char free text* for unrecognized/over-long messages
+    /// rather than erroring (its `Ft8Error` is not yet constructed), so `Ok`
+    /// does **not** guarantee round-trip fidelity; over-long input is
+    /// truncated to 13 chars; unknown characters are mapped to space.
+    /// Additionally, upstream `pack_free_text` truncates on a *byte* boundary
+    /// and can panic on multi-byte UTF-8; this wrapper **strips non-ASCII
+    /// bytes** before calling it (FT8 carries ASCII only anyway) and wraps
+    /// the call in [`std::panic::catch_unwind`], turning any upstream panic
+    /// into [`EncodeError`]. `Ok` still does not promise a faithful
+    /// round-trip — validate messages yourself if that matters.
     pub fn encode_message(
         &self,
         message: &str,
         freq_hz: f32,
         sample_rate: u32,
     ) -> Result<Vec<f32>, EncodeError> {
-        self.inner
-            .encode_message(message, freq_hz, sample_rate)
-            .map_err(|e| EncodeError::Message(format!("{e:?}")))
+        if sample_rate == 0 {
+            return Err(EncodeError::Message("sample_rate must be > 0".into()));
+        }
+        if !freq_hz.is_finite() {
+            return Err(EncodeError::Message(format!(
+                "freq_hz must be finite, got {freq_hz}"
+            )));
+        }
+
+        // FT8 carries ASCII only; strip non-ASCII so upstream can never
+        // truncate inside a multi-byte UTF-8 character (it would panic).
+        // ASCII control/unknown chars are mapped to space by `pack77`.
+        let safe_message: String = message.chars().filter(|c| c.is_ascii()).collect();
+
+        let inner = &self.inner;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.encode_message(&safe_message, freq_hz, sample_rate)
+        }));
+
+        match result {
+            Ok(inner_result) => inner_result.map_err(|e| EncodeError::Message(format!("{e:?}"))),
+            Err(_) => Err(EncodeError::Message(
+                "ft8-engine panicked while packing the message".into(),
+            )),
+        }
     }
 }
 
@@ -318,14 +371,68 @@ mod tests {
     fn never_panics_on_garbage_and_long_messages() {
         let s = Session::new(None, 1);
         // ft8-engine's pack77 falls back to truncated free text rather than
-        // erroring; what matters here is no panic and no silent corruption
-        // of the pipeline. Both `Ok` and `Err` are acceptable to this crate.
+        // erroring; what matters here is no panic escapes. Both `Ok` and
+        // `Err` are acceptable to this crate.
         let _ = s.encode_message(
             "THIS IS DEFINITELY WAY TOO LONG FOR ANY FT8 MESSAGE PACKING AT ALL",
             1000.0,
             NATIVE_SAMPLE_RATE,
         );
         let _ = s.encode_message("", 1000.0, NATIVE_SAMPLE_RATE);
-        let _ = s.encode_message("\u{1F600}\u{1F600}\u{1F600}", 1000.0, NATIVE_SAMPLE_RATE);
+        // Multi-byte UTF-8 that upstream `String::truncate(13)` would panic
+        // on (16-byte 4-emoji; 14-byte 12A+é straddling byte 13). Regression
+        // for the blocking review finding; `catch_unwind` + ASCII-strip.
+        let _ = s.encode_message(
+            "\u{1F600}\u{1F600}\u{1F600}\u{1F600}",
+            1000.0,
+            NATIVE_SAMPLE_RATE,
+        );
+        let _ = s.encode_message("AAAAAAAAAAAA\u{00E9}", 1000.0, NATIVE_SAMPLE_RATE);
+        let _ = s.encode_message("CQ K1ABC FN42\u{1F600}", 1000.0, NATIVE_SAMPLE_RATE);
+        // invalid numeric args -> Err, never panic
+        assert!(s.encode_message("CQ K1ABC FN42", 1000.0, 0).is_err());
+        assert!(s
+            .encode_message("CQ K1ABC FN42", f32::NAN, NATIVE_SAMPLE_RATE)
+            .is_err());
+        assert!(s
+            .encode_message("CQ K1ABC FN42", f32::INFINITY, NATIVE_SAMPLE_RATE)
+            .is_err());
+    }
+
+    #[test]
+    fn ft4_decode_stream_multiple_slots() {
+        // Two FT4 slots back to back; verifies slot splitting AND the
+        // half-second-aware UTC rounding for even/odd (A7) tracking.
+        let mode = Mode::Ft4;
+        let rate = NATIVE_SAMPLE_RATE;
+        let period = mode.period_seconds();
+        let slot_len = (period * rate as f32).round() as usize; // 7.5 s
+
+        let enc = Session::with_mode(None, 1, mode);
+        let msgs = ["CQ K1ABC FN42", "K1ABC W9XYZ RR73"];
+        let mut audio = Vec::new();
+        for m in msgs {
+            let sig = enc.encode_message(m, 1000.0, rate).expect("encode");
+            let mut slot = vec![0.0f32; slot_len];
+            let n = sig.len().min(slot_len);
+            slot[..n].copy_from_slice(&sig[..n]);
+            audio.extend_from_slice(&slot);
+        }
+
+        let mut dec = Session::with_mode(None, 3, mode);
+        let out = dec.decode_stream(&audio, rate, 0);
+        for m in msgs {
+            assert!(
+                out.iter().any(|d| d.message == m),
+                "missing {m}; got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_window_zero_sample_rate_is_empty() {
+        let mut s = Session::new(None, 1);
+        let window = vec![0.0f32; NATIVE_SAMPLE_RATE as usize];
+        assert!(s.decode_window(&window, 0, 0).is_empty()); // no div-by-zero
     }
 }

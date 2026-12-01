@@ -42,8 +42,9 @@ cargo run --release --bin ft8-encode -- "CQ W4HO DN70" cq.wav --freq 1500
 cargo run --release --bin ft8-decode -- cq.wav --my-call K1ABC --depth 3
 ```
 
-Output lines: `SNR dt freq message [AP]`, WSJT-X conventions; SNR in dB over
-2500 Hz. `ft8-encode` writes 16-bit PCM mono; it is GFSK-shaped, ramped, with
+Output lines: `SNR_dB dt_s freq_Hz message [AP]`; SNR in dB over 2500 Hz;
+`[AP:CQ]`/`[AP:mycall]` mark a-priori decodes (WSJT-X-style metrics, simplified
+layout). `ft8-encode` writes 16-bit PCM mono; it is GFSK-shaped, ramped, with
 0.5 s leading silence. **Stay attended and start on a UTC slot boundary; see
 the repo README rules of use.** This tool synthesizes audio; it does not key a
 radio.

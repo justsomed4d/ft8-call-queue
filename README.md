@@ -37,7 +37,7 @@ cargo run --release --bin ft8-encode -- "CQ W4HO DN70" cq.wav --freq 1500   # me
 cargo run --release --bin ft8-decode -- cq.wav --my-call K1ABC --depth 3    # WAV → messages
 ```
 
-Decoding reads mono audio and prints `SNR dt freq message` (WSJT-X conventions). Encoding writes 16-bit PCM WAV. **Stay attended; start on a UTC slot boundary; rules of use below apply.**
+Decoding reads mono audio and prints `SNR_dB dt_s freq_Hz message [AP]` (SNR dB over 2500 Hz; WSJT-X-style metrics, simplified layout). Encoding writes 16-bit PCM WAV. **Stay attended; start on a UTC slot boundary; rules of use below apply.**
 
 ## WSJT-X settings
 
