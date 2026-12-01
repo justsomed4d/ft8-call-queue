@@ -24,6 +24,20 @@ WSJT-X itself will not make consecutive fully automated QSOs: Auto Seq turns Ena
 - Python 3.10+ (stdlib only)
 - WSJT-X 2.2+ or later (tested against the schema 3 UDP protocol used through WSJT-X 3.x), or JTDX / WS – Digital Mode Suite
 - GridTracker2, if you want the roster and the optional alert hook
+- Rust toolchain, **only** for the optional standalone FT8 decoder/encoder in `ft8/` (not needed to run `queue.py`)
+
+## FT8 decoder / encoder (Rust library)
+
+Standalone FT8 + FT4 **decode** and **encode** as a Rust library, `ft8-queue-engine`, in [`ft8/`](ft8/), built on the [`ft8-engine`](https://docs.rs/ft8-engine) crate. It does not change `queue.py`, which keeps consuming WSJT-X UDP. See [docs/FT8-RUST-REVIEW.md](docs/FT8-RUST-REVIEW.md) for a review of W4HO's work (Vox Tenuis / Tegmen), `ibelinp/ft8`, and licensing (`ft8-engine` is **GPL-3.0-only**; the new crate is GPL-3.0-only; `queue.py` is not relicensed).
+
+```bash
+cd ft8
+cargo test
+cargo run --release --bin ft8-encode -- "CQ W4HO DN70" cq.wav --freq 1500   # message → WAV
+cargo run --release --bin ft8-decode -- cq.wav --my-call K1ABC --depth 3    # WAV → messages
+```
+
+Decoding reads mono audio and prints `SNR dt freq message` (WSJT-X conventions). Encoding writes 16-bit PCM WAV. **Stay attended; start on a UTC slot boundary; rules of use below apply.**
 
 ## WSJT-X settings
 

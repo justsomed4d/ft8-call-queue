@@ -29,6 +29,7 @@ queued and heard calling CQ / QRZ.
 - `udp_fanout.py` — unicast fan-out for Linux/CachyOS multicast-loopback-broken setups; WSJT-X → 127.0.0.1:2237 → consumers :2238 (GridTracker) + :2239 (queue); Replies relayed back to WSJT-X source.
 - `run.sh` / `run-fg.sh` / `fix-wsjtx-udp-lo.sh` / `cr-alert.example.sh` — launch helpers and GridTracker alert hook example.
 - `README.md` — user docs; also rendered into the Web UI help panel via `readme_to_help_html()`.
+- `ft8/` — **standalone Rust FT8/FT4 decoder + encoder** (`ft8-queue-engine`, GPL-3.0-only), wrapping `ft8-engine` 0.5; CLIs `ft8-decode` / `ft8-encode`; strict mono WAV; session `Mode::Ft8/Ft4`; **not wired into `queue.py`**. Review: `docs/FT8-RUST-REVIEW.md`. Build/test: `cd ft8 && cargo test`. Rust toolchain not needed for the Python tool.
 
 ### WSJT-X UDP protocol (schema 3, Qt_5_4 QDataStream, big-endian)
 
@@ -64,6 +65,7 @@ queued and heard calling CQ / QRZ.
 
 - `python3 queue.py --self-test` — pack/unpack checks, queue logic, levers, callbacks, skip, state persistence, watch, worked set, ADIF parsing/loading. Must pass before any protocol change is accepted.
 - `python3 -m py_compile queue.py udp_fanout.py`.
+- `cd ft8 && cargo test` — Rust `ft8-queue-engine`: unit + WAV + encode→WAV→decode roundtrips (FT8 + FT4, noise). And `cargo build --release`.
 
 ## Roadmap / known gaps (expansion ideas)
 
@@ -73,3 +75,4 @@ queued and heard calling CQ / QRZ.
 4. Wanted-list management UI beyond GridTracker alerts.
 5. SNR / confidence thresholds for auto-Reply; hunt rotation heuristics.
 6. ~~Band / mode watch — **DONE (2026-11-30)**: `--bands`, `--modes`; persisted worked set (state v4).~~
+7. ~~Standalone Rust FT8/FT4 decoder + encoder (`ft8/`, `ft8-queue-engine`, issue #4)~~ — **DONE**; possible follow-ups: feed `ft8-decode` into `queue.py` `CQ`/`DIRECTED` matching; expose `ft8-engine` C FFI to Python `ctypes`; A/B against W4HO Vox Tenuis (MIT).

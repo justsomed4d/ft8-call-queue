@@ -1,0 +1,13 @@
+[package]
+name = "ft8-queue-engine"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "FT8/FT4 decoder and encoder for ft8-call-queue, built on the ft8-engine Rust library"
+readme = "README.md"
+
+[dependencies]
+ft8-engine = "0.5"
+
+[profile.release]
+opt-level = 3
