@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import html as html_lib
 import json
+import math
 import re
 import socket
 import struct
@@ -520,6 +521,12 @@ QUEUED_CQ_STYLES = ("none", "highlight", "hide_btn", "both")
 # A higher entry only blocks lower ones if it CQ'd within this window.
 PRIORITY_FRESH_S = 45
 
+# Hunt rotation hardening: auto-advance when the active station stops calling
+# (no CQ re-call, no answer to us) or drifts away mid-CQ — i.e. no usable
+# signal from it for this long, and no QSO has started. Only applies while not
+# transmitting (FT8 is half-duplex). 0 = off.
+DEFAULT_SILENCE_TIMEOUT_S = 90.0
+
 DEFAULT_STATE_PATH = Path.home() / ".cache" / "ft8-call-queue" / "queue.json"
 
 
@@ -709,12 +716,20 @@ class CallQueue:
         state_path: Optional[Path] = None,
         bands: Optional[set[str]] = None,
         modes: Optional[set[str]] = None,
+        silence_timeout: float = DEFAULT_SILENCE_TIMEOUT_S,
     ):
         self.lock = threading.Lock()
         self.queue: list[QueueItem] = []
         self.armed = False
         # Unanswered TX periods before Halt (UI offers 1 / 3 / 5).
         self.timeout_cycles = max(1, int(timeout_cycles))
+        # Seconds of hearing nothing from the active station (no CQ re-call, no
+        # answer to us) before auto-advancing to the next queued CQ; 0 = off.
+        try:
+            st = float(silence_timeout)
+        except (TypeError, ValueError):
+            st = DEFAULT_SILENCE_TIMEOUT_S
+        self.silence_timeout = max(0.0, st) if math.isfinite(st) else DEFAULT_SILENCE_TIMEOUT_S
         self.skip_b4 = skip_b4
         self.cq_ttl = max(0, int(cq_ttl))  # seconds; 0 = never expire
         self.queued_cq_style = "both"  # none | highlight | hide_btn | both
@@ -744,6 +759,9 @@ class CallQueue:
         self.sock: Optional[socket.socket] = None
         self.active: Optional[str] = None
         self.active_started: float = 0.0
+        # Wall-clock time active station last gave a usable signal (CQ re-call,
+        # or a message directed at us) — see _note_active_heard_locked().
+        self.active_last_heard: float = 0.0
         self.cycles_on_active = 0
         self.heard_reply = False
         # After Skip/timeout Halt, WSJT-X often still reports the old DX + Enable Tx
@@ -946,6 +964,8 @@ class CallQueue:
                 "active": self.active,
                 "cycles_on_active": self.cycles_on_active,
                 "timeout_cycles": self.timeout_cycles,
+                "silence_timeout": self.silence_timeout,
+                "active_last_heard": self.active_last_heard,
                 "cq_ttl": self.cq_ttl,
                 "queued_cq_style": self.queued_cq_style,
                 "heard_reply": self.heard_reply,
@@ -980,6 +1000,23 @@ class CallQueue:
             self.timeout_cycles = max(1, int(n))
             self.event(f"TX turns set to {self.timeout_cycles}")
         return f"timeout_cycles={self.timeout_cycles}"
+
+    def set_silence_timeout(self, seconds: float) -> str:
+        """Seconds of hearing nothing from active before auto-advancing; 0 = off."""
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return "silence timeout needs a number of seconds (0 = off)"
+        if not math.isfinite(seconds):
+            return "silence timeout needs a finite number of seconds (0 = off)"
+        seconds = max(0.0, seconds)
+        with self.lock:
+            self.silence_timeout = seconds
+            if seconds > 0:
+                self.event(f"silence timeout {seconds:g}s (auto-advance when active stops calling / drifts away)")
+            else:
+                self.event("silence timeout off (no auto-advance on silence)")
+        return f"silence_timeout={seconds:g}"
 
     def set_queued_cq_style(self, style: str) -> str:
         style = (style or "").strip().lower()
@@ -1046,6 +1083,8 @@ class CallQueue:
             self.queue = [i for i in self.queue if i.call != call]
             if self.active == call:
                 self.active = None
+                self.active_started = 0.0
+                self.active_last_heard = 0.0
                 self.cycles_on_active = 0
                 self.heard_reply = False
             self._save_locked()
@@ -1060,6 +1099,8 @@ class CallQueue:
             calls = [i.call for i in self.queue]
             self.queue = []
             self.active = None
+            self.active_started = 0.0
+            self.active_last_heard = 0.0
             self.cycles_on_active = 0
             self.heard_reply = False
             self._save_locked()
@@ -1211,7 +1252,10 @@ class CallQueue:
             self.armed = value
             if not value:
                 self.active = None
+                self.active_started = 0.0
+                self.active_last_heard = 0.0
                 self.cycles_on_active = 0
+                self.heard_reply = False
             self.event("ARMED — will answer queued CQs" if value else "disarmed")
         return "armed" if value else "disarmed"
 
@@ -1237,6 +1281,8 @@ class CallQueue:
             self.queue = [i for i in self.queue if i.call != call]
             if self.active == call:
                 self.active = None
+                self.active_started = 0.0
+                self.active_last_heard = 0.0
                 self.cycles_on_active = 0
                 self.heard_reply = False
             self._skip_ignore_dx = call
@@ -1256,10 +1302,67 @@ class CallQueue:
             ident = self.ident
             self.armed = False
             self.active = None
+            self.active_started = 0.0
+            self.active_last_heard = 0.0
             self.cycles_on_active = 0
+            self.heard_reply = False
             self.event("Halt Tx + disarmed")
         self._send(pack_halt_tx(ident, auto_tx_only=False))
         return "halted"
+
+    def _note_active_heard_locked(self, msg: str, de: str = "") -> None:
+        """Refresh the silence watchdog when active gives a usable signal.
+
+        Signs of life (only counted while no QSO has started, i.e. not
+        ``heard_reply``): active re-calls CQ, or active directs a message at
+        us. Active transmitting to somebody *else* is NOT a sign we can work
+        it — that is exactly 'stops calling' / drifting away mid-CQ.
+        """
+        if not self.active:
+            return
+        call = self.active.upper()
+        text = (msg or "").strip()
+        cq = parse_cq(text)
+        if cq and (cq["call"] or "").upper() == call:
+            self.active_last_heard = time.time()
+            return
+        if self._callback_from(text, (de or "").upper()) == call:
+            self.active_last_heard = time.time()
+            return
+
+    def _active_silence_exceeded_locked(self, now: float) -> bool:
+        """Active station stopped calling / drifted away mid-CQ (no QSO started)."""
+        if not self.active:
+            return False
+        if self.heard_reply:
+            return False  # established QSO / callback: stay until QSO Logged
+        if self.silence_timeout <= 0:
+            return False  # disabled
+        if self.status.get("transmitting"):
+            return False  # can't hear anyone while WE transmit (half-duplex)
+        last = self.active_last_heard or self.active_started
+        if last <= 0:
+            return False
+        return (now - last) >= self.silence_timeout
+
+    def check_active_silence(self) -> None:
+        """Auto-advance hunt rotation if active stops calling or drifts away mid-CQ."""
+        with self.lock:
+            now = time.time()
+            if not self._active_silence_exceeded_locked(now):
+                return
+            ident = self.ident
+            halt_call = self.active
+            last = self.active_last_heard or self.active_started
+            since = int(max(0, now - last))
+            self._drop_active_locked(
+                f"not heard for {since}s — stopped calling / drifted away, advancing"
+            )
+        self._send(pack_halt_tx(ident, auto_tx_only=False))
+        if halt_call:
+            self._highlight(ident, halt_call, queued=False)
+        # If another queued station CQ'd recently, Reply immediately.
+        self._try_next_queued_cq()
 
     def _drop_active_locked(self, reason: str) -> None:
         call = self.active
@@ -1268,6 +1371,8 @@ class CallQueue:
         self.event(f"{call}: {reason}")
         self.queue = [i for i in self.queue if i.call != call]
         self.active = None
+        self.active_started = 0.0
+        self.active_last_heard = 0.0
         self.cycles_on_active = 0
         self.heard_reply = False
         self._skip_ignore_dx = call
@@ -1376,6 +1481,7 @@ class CallQueue:
                 return
             self.active = target
             self.active_started = now
+            self.active_last_heard = now
             self.cycles_on_active = 0
             self.heard_reply = False
             for item in self.queue:
@@ -1445,6 +1551,8 @@ class CallQueue:
             if halt_call:
                 self._highlight(halt_ident, halt_call, queued=False)
             self._try_next_queued_cq()
+        else:
+            self.check_active_silence()
 
     def on_clear(self) -> None:
         # Band Activity was erased: prior decodes can no longer be Replied to.
@@ -1516,6 +1624,9 @@ class CallQueue:
             band = hz_to_band(st["dial_freq"]) if st.get("dial_freq") else ""
             mode_name = (st.get("mode") or MODE_MARKERS.get(dec.get("mode") or "", "")).upper()
 
+            # Hunt rotation: CQ re-call or a message to us from active is a sign of life.
+            self._note_active_heard_locked(msg, de)
+
             if cq:
                 self._note_cq_locked(
                     {
@@ -1559,6 +1670,7 @@ class CallQueue:
                     if self.active != callback_from:
                         self.active = callback_from
                         self.active_started = time.time()
+                        self.active_last_heard = time.time()
                         self.cycles_on_active = 0
                         self.heard_reply = True
                         self.event(
@@ -1621,6 +1733,7 @@ class CallQueue:
                         if not blocker:
                             self.active = target
                             self.active_started = time.time()
+                            self.active_last_heard = time.time()
                             self.cycles_on_active = 0
                             self.heard_reply = False
                             for i in self.queue:
@@ -1636,22 +1749,23 @@ class CallQueue:
                             snap = self._make_snap_locked(ident, dec, msg)
                             highlight_call = target
 
-        if snap is None:
-            return
-        pkt = pack_reply(
-            snap.ident,
-            snap.time,
-            snap.snr,
-            snap.dt,
-            snap.df,
-            snap.mode,
-            snap.message,
-            snap.low_confidence,
-            modifiers=MOD_NONE,
-        )
-        self._send(pkt)
-        if highlight_call:
-            self._highlight(ident, highlight_call, queued=True)
+        if snap is not None:
+            pkt = pack_reply(
+                snap.ident,
+                snap.time,
+                snap.snr,
+                snap.dt,
+                snap.df,
+                snap.mode,
+                snap.message,
+                snap.low_confidence,
+                modifiers=MOD_NONE,
+            )
+            self._send(pkt)
+            if highlight_call:
+                self._highlight(ident, highlight_call, queued=True)
+        # Hunt rotation hardening: auto-advance if active stopped calling / drifted away.
+        self.check_active_silence()
 
     def _highlight(self, ident: str, call: str, queued: bool) -> None:
         if not call or not ident:
@@ -1705,6 +1819,8 @@ def udp_loop(q: CallQueue, sock: socket.socket, stop: threading.Event) -> None:
         try:
             data, addr = sock.recvfrom(65535)
         except socket.timeout:
+            # Idle tick: hunt-rotation silence watchdog still runs when nothing arrives.
+            q.check_active_silence()
             continue
         except OSError:
             if stop.is_set():
@@ -1826,6 +1942,15 @@ HTML = """<!DOCTYPE html>
       <option value="5">5</option>
     </select>
   </label>
+  <label class="muted tip" data-tip="Auto-advance hunt rotation: drop the active station and call the next queued CQ if it stops calling (no CQ re-call, no answer) or drifts away for this long. Off disables; QSOs in progress are unaffected.">Silence
+    <select id="silence_timeout" onchange="post('/api/silence-timeout',{seconds:+this.value})">
+      <option value="0">off</option>
+      <option value="45">45 s</option>
+      <option value="90">90 s</option>
+      <option value="120">2 min</option>
+      <option value="180">3 min</option>
+    </select>
+  </label>
 </div>
 <div class="row">
   <input id="call" class="tip" data-tip="Type a callsign and press Enter or Add. Queue is saved to disk across restarts." placeholder="callsign" onkeydown="if(event.key==='Enter')add()">
@@ -1922,6 +2047,11 @@ async function refresh(){
   if(document.activeElement !== turns){
     const tv = String(s.timeout_cycles ?? 3);
     if([...turns.options].some(o => o.value === tv)) turns.value = tv;
+  }
+  const sil = document.getElementById('silence_timeout');
+  if(sil && document.activeElement !== sil){
+    const sv = String(Math.round(s.silence_timeout ?? 90));
+    if([...sil.options].some(o => o.value === sv)) sil.value = sv;
   }
   const ttl = document.getElementById('cq_ttl');
   if(document.activeElement !== ttl){
@@ -2290,6 +2420,14 @@ def make_handler(q: CallQueue):
                 if turns not in (1, 3, 5):
                     turns = 3
                 self._json({"ok": q.set_timeout_cycles(turns)})
+            elif path == "/api/silence-timeout":
+                try:
+                    seconds = float(data.get("seconds"))
+                except (TypeError, ValueError):
+                    seconds = 90.0
+                if seconds < 0:
+                    seconds = 0.0
+                self._json({"ok": q.set_silence_timeout(seconds)})
             elif path == "/api/queued-cq-style":
                 self._json({"ok": q.set_queued_cq_style(str(data.get("style") or ""))})
             elif path == "/api/from-alert":
@@ -2617,12 +2755,150 @@ def self_test() -> None:
         assert q9.load_adif(adif_file) == 1
         assert ("WB5CXJ", "20M", "FT8") in q9.worked
 
+    # --- Hunt rotation hardening: auto-advance when active stops calling / drifts away mid-CQ.
+    def _silent_queue(silence_timeout: float = 60.0) -> CallQueue:
+        q = CallQueue(cq_ttl=600, silence_timeout=silence_timeout)
+        q.add("K1AAA")
+        q.add("K2BBB")
+        q.arm(True)
+        q.status = {
+            "dial_freq": 14_200_000,
+            "mode": "FT8",
+            "special_op": 0,
+            "transmitting": False,
+            "tx_enabled": False,
+            "dx_call": "",
+            "de_call": "N0CALL",
+        }
+        return q
+
+    def _fresh_cq(call: str, msg: str, t: float) -> dict:
+        return {
+            "call": call, "dir": "", "snr": -8, "dt": 0.1, "df": 900,
+            "mode": "~", "time": 123, "low_confidence": False,
+            "message": msg, "t": t,
+        }
+
+    sr = _silent_queue(60.0)
+    now = time.time()
+    with sr.lock:
+        sr.active = "K1AAA"
+        sr.active_started = now
+        sr.active_last_heard = now
+        sr.heard_reply = False
+        sr.recent_cqs = [_fresh_cq("K2BBB", "CQ K2BBB DM79", now)]
+    # Nothing wrong yet: still active.
+    sr.check_active_silence()
+    assert sr.active == "K1AAA"
+    # Silence not yet exceeded.
+    with sr.lock:
+        sr.active_last_heard = now - 59
+    sr.check_active_silence()
+    assert sr.active == "K1AAA"
+    # Silence exceeded -> auto-advance to next queued CQ; K1AAA dropped.
+    with sr.lock:
+        sr.active_last_heard = now - 61
+    sr.check_active_silence()
+    assert sr.active == "K2BBB"
+    assert [i.call for i in sr.queue] == ["K2BBB"]
+    assert "K1AAA" not in [i.call for i in sr.queue]
+
+    # With no other fresh queued CQ, active simply clears (rotation ends).
+    sr2 = _silent_queue(60.0)
+    with sr2.lock:
+        sr2.active = "K1AAA"
+        sr2.active_last_heard = time.time() - 120
+        sr2.recent_cqs = []
+    sr2.check_active_silence()
+    assert sr2.active is None
+
+    # Disabled with silence_timeout=0.
+    sr3 = _silent_queue(0.0)
+    with sr3.lock:
+        sr3.active = "K1AAA"
+        sr3.active_last_heard = time.time() - 99999
+    sr3.check_active_silence()
+    assert sr3.active == "K1AAA"
+
+    # Established QSO (heard_reply) is exempt — stay until QSO Logged (callbacks too).
+    sr4 = _silent_queue(60.0)
+    with sr4.lock:
+        sr4.active = "K1AAA"
+        sr4.heard_reply = True
+        sr4.active_last_heard = time.time() - 99999
+    sr4.check_active_silence()
+    assert sr4.active == "K1AAA"
+
+    # While WE are transmitting (half-duplex) silence is not counted.
+    sr5 = _silent_queue(60.0)
+    with sr5.lock:
+        sr5.active = "K1AAA"
+        sr5.active_last_heard = time.time() - 99999
+        sr5.status = dict(sr5.status, transmitting=True)
+    sr5.check_active_silence()
+    assert sr5.active == "K1AAA"
+
+    # Sign of life from active refreshes the silence watchdog.
+    sr6 = _silent_queue(60.0)
+    old = time.time() - 120
+    with sr6.lock:
+        sr6.active = "K1AAA"
+        sr6.active_last_heard = old
+        sr6._note_active_heard_locked("CQ K1AAA FN42", "N0CALL")        # re-calling CQ
+        assert sr6.active_last_heard > old
+        sr6.active_last_heard = old
+        sr6._note_active_heard_locked("N0CALL K1AAA -12", "N0CALL")     # answering us
+        assert sr6.active_last_heard > old
+        sr6.active_last_heard = old
+        sr6._note_active_heard_locked("K9ZZZ K1AAA -05", "N0CALL")      # active calling someone else: NO signal
+        assert sr6.active_last_heard == old
+        sr6._note_active_heard_locked("CQ K9ZZZ EM48", "N0CALL")        # unrelated CQ: no signal
+        assert sr6.active_last_heard == old
+    # active re-calling CQ mid-silence keeps rotation on it (no auto-advance).
+    sr7 = _silent_queue(60.0)
+    with sr7.lock:
+        sr7.active = "K1AAA"
+        sr7.active_last_heard = time.time() - 120
+        sr7.cycles_on_active = 0
+    sr7.on_decode(
+        "WSJT-X",
+        {"new": True, "off_air": False, "message": "CQ K1AAA FN42", "time": 123,
+         "snr": -8, "dt": 0.1, "df": 900, "mode": "~", "low_confidence": False},
+        ("127.0.0.1", 2237),
+    )
+    assert sr7.active == "K1AAA"
+    assert sr7.active_last_heard > time.time() - 5
+
+    # Unrelated traffic while active is silent -> auto-advance still fires.
+    sr8 = _silent_queue(60.0)
+    now8 = time.time()
+    with sr8.lock:
+        sr8.active = "K1AAA"
+        sr8.active_last_heard = now8 - 120
+        sr8.recent_cqs = []
+    sr8.on_decode(
+        "WSJT-X",
+        {"new": True, "off_air": False, "message": "CQ K9ZZZ EM48", "time": 123,
+         "snr": -8, "dt": 0.1, "df": 900, "mode": "~", "low_confidence": False},
+        ("127.0.0.1", 2237),
+    )
+    assert sr8.active is None
+
+    # set_silence_timeout + snapshot exposure.
+    st = _silent_queue(60.0)
+    assert st.set_silence_timeout(45) == "silence_timeout=45"
+    assert st.snapshot()["silence_timeout"] == 45
+    assert st.set_silence_timeout(0) == "silence_timeout=0"
+    assert st.silence_timeout == 0
+    assert st.set_silence_timeout("nope") == "silence timeout needs a number of seconds (0 = off)"
+    assert st.set_silence_timeout(-5) == "silence_timeout=0"  # clamped
+
     print("self-test ok")
 
 
 def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
     print(
-        "commands: add CALL | del CALL | up CALL | down CALL | clear | lever TAG [WEIGHT] | unlever TAG | arm | disarm | halt | skip | tx-turns N | cq-ttl SECONDS | status | quit",
+        "commands: add CALL | del CALL | up CALL | down CALL | clear | lever TAG [WEIGHT] | unlever TAG | arm | disarm | halt | skip | tx-turns N | silence-timeout SECONDS | cq-ttl SECONDS | status | quit",
         flush=True,
     )
     while not stop.is_set():
@@ -2672,6 +2948,8 @@ def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
                 print(q.set_timeout_cycles(int(parts[1])))
             except ValueError:
                 print("tx-turns needs integer (1, 3, or 5)")
+        elif cmd in ("silence-timeout", "silencetimeout", "idle-timeout") and len(parts) > 1:
+            print(q.set_silence_timeout(parts[1]))
         elif cmd == "status":
             print(json.dumps(q.snapshot(), indent=2, default=str))
         elif cmd in ("quit", "exit"):
@@ -2693,6 +2971,16 @@ def main() -> int:
         type=int,
         default=3,
         help="unanswered TX turns before Halt (default 3; UI offers 1/3/5)",
+    )
+    p.add_argument(
+        "--silence-timeout",
+        type=float,
+        default=DEFAULT_SILENCE_TIMEOUT_S,
+        help=(
+            "auto-advance hunt rotation: seconds hearing nothing from the active "
+            "station (no CQ re-call, no answer) before dropping it and calling "
+            f"the next queued station; 0=off (default {DEFAULT_SILENCE_TIMEOUT_S:g})"
+        ),
     )
     p.add_argument(
         "--cq-ttl",
@@ -2748,6 +3036,7 @@ def main() -> int:
         state_path=state_path,
         bands=set(b for b in args.bands.split(",") if b and b.strip()) or None,
         modes=set(m for m in args.modes.split(",") if m and m.strip()) or None,
+        silence_timeout=args.silence_timeout,
     )
     q.load_state()
     adif_paths = resolve_adif_paths(args.adif)

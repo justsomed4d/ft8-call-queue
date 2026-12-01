@@ -104,13 +104,14 @@ python3 queue.py                      # multicast 224.0.0.73:2237, UI on 127.0.0
 
 Open http://127.0.0.1:8765/ — add calls, then click **Arm**.
 
-Stdin commands: `add CALL`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `cq-ttl SECONDS`, `status`, `quit`.
+Stdin commands: `add CALL`, `del CALL`, `up CALL`, `down CALL`, `clear`, `arm`, `disarm`, `halt`, `skip`, `tx-turns N`, `silence-timeout SECONDS`, `cq-ttl SECONDS`, `status`, `quit`.
 
 Useful flags:
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--timeout-cycles` | `3` | Unanswered TX turns before Halt (UI offers 1 / 3 / 5) |
+| `--silence-timeout` | `90` | **Hunt rotation hardening:** auto-advance to the next queued CQ if the active station stops calling (no CQ re-call, no answer to us) or drifts away mid-CQ for this many seconds; `0` = off. QSOs in progress (active answered us / callbacks) are not dropped. |
 | `--cq-ttl` | `600` | Drop a station from Recent CQs after N seconds without a CQ (`0` = never) |
 | `--call-b4` | off | Allow calling a station already logged this session / today UTC (worked-before is persisted in the saved state) |
 | `--cty` | auto | Big CTY `cty.dat` for DXCC / CQ-zone labels (see below) |
@@ -172,7 +173,8 @@ On startup the companion also loads worked-before marks from WSJT-X's ADIF log (
 4. If another queued station **above** this one has also CQ'd within the last ~45 s, skip this decode and wait for the higher-priority station (reorder with ↑ / ↓).
 5. It echoes that decode back as a type-4 Reply, copying time, SNR, Δt, Δf, **mode marker**, message, and low-confidence exactly. The mode field is the Band Activity marker (`~` for FT8, `+` for FT4), not the string `FT8`.
 6. Auto Seq runs the exchange. A type-5 QSO Logged, or N unanswered **TX turns** (callbacks exempt), clears that call and waits for the next queued CQ.
-7. Queued calls are highlighted in WSJT-X's Band Activity window (type 13). The queue list is written to `--state` after every change.
+7. **Hunt rotation hardening:** if the active station stops calling or drifts away mid-CQ — nothing heard from it for `--silence-timeout` seconds (no CQ re-call, no answer to us; not counted while WSJT-X is transmitting, since FT8 is half-duplex) and no QSO has started — it is dropped, Tx is halted, and the next fresh queued CQ is called automatically. An active station that has answered us (or a callback) stays until QSO Logged.
+8. Queued calls are highlighted in WSJT-X's Band Activity window (type 13). The queue list is written to `--state` after every change.
 
 Control messages are sent to the source address/port of the last datagram from that WSJT-X instance, which is required by the protocol.
 

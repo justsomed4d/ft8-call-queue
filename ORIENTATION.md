@@ -19,6 +19,7 @@ queued and heard calling CQ / QRZ.
 - Auto-Reply (type 4) when a queued station is decoded calling CQ/QRZ; levers for CQ directives (DX, POTA, …) with weights that outrank the callsign queue.
 - Callback mode: station calls us → pick up and stay until QSO Logged (TX-turn timeout exempt).
 - TX-turn watchdog (1/3/5) → Halt Tx; Skip current; Halt Tx + disarm.
+- **Hunt rotation hardening (issue #2):** silence watchdog auto-advances when the active station stops calling or drifts away mid-CQ. Tracks `active_last_heard` (wall clock; refreshed only by CQ re-call from active or a message directed at us while `not heard_reply`); if nothing is heard for `silence_timeout` s (`--silence-timeout`, stdin `silence-timeout`, `/api/silence-timeout`, UI "Silence"; default 90, `0` = off), `check_active_silence()` drops active + Halt Tx + `_try_next_queued_cq()`, exactly like TX-timeout. Runs from `on_status`, `on_decode`, and UDP idle ticks. Not counted while `transmitting` (half-duplex); `heard_reply` / callback exempt (stay until QSO Logged); complements the TX-turn watchdog, which only counts our TX→RX edges and would otherwise stick when WSJT-X drops Enable Tx / active stops calling.
 - Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 4: `worked` + `worked_days`) — cross-restart persistence added 2026-11-30; **ADIF load added 2026-12-01** with once-per-UTC-day-per-band dedupe via `worked_days` key `(call, band, YYYY-MM-DD)`; `--call-b4` allows re-calling today.
 - **Band / mode watch (added 2026-11-30):** `--bands` (e.g. `20m,40m`) and `--modes` (e.g. `FT8,FT4`) gate auto-Reply and callbacks; default = all.
 - **ADIF worked-before (added 2026-12-01):** `--adif PATH` or auto-detect `*.adif`; `mark_worked()` enforces once-per-UTC-day-per-band; `parse_adif_records()` splits on `<EOR>`, fields `<TAG:LEN>VALUE`.
@@ -71,5 +72,5 @@ queued and heard calling CQ / QRZ.
 2. ~~ADIF worked-before import from WSJT-X log dir (`--adif PATH`).~~ — **DONE (2026-12-01)**.
 3. FreeText (type 9) and REPLAY (type 7) handling.
 4. Wanted-list management UI beyond GridTracker alerts.
-5. SNR / confidence thresholds for auto-Reply; hunt rotation heuristics.
+5. SNR / confidence thresholds for auto-Reply; ~~hunt rotation hardening — **DONE (issue #2)**: silence watchdog auto-advances when active stops calling / drifts away mid-CQ~~; remaining: SNR/confidence-weighted rotation.
 6. ~~Band / mode watch — **DONE (2026-11-30)**: `--bands`, `--modes`; persisted worked set (state v4).~~
