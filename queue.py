@@ -78,15 +78,22 @@ SPECIAL_OP = {
 }
 
 
-def normalize_mode(mode: Optional[str]) -> str:
-    """Canonical mode name for a Band Activity marker ('~') or a name ('FT8')."""
-    key = (mode or "").strip().upper()
+def normalize_mode(mode: Any) -> str:
+    """Canonical mode name for a Band Activity marker ('~') or a name ('FT8').
+
+    Non-string inputs are coerced (empty/None -> ''). Unknown non-empty
+    modes pass through uppercased (only known markers are remapped).
+    """
+    key = str(mode or "").strip().upper()
     return MODE_MARKERS.get(key, key)
 
 
-def normalize_band(band: Optional[str]) -> str:
-    """Canonical band label for ADIF / status values, e.g. '20m' -> '20M'."""
-    b = (band or "").strip().upper()
+def normalize_band(band: Any) -> str:
+    """Canonical band label for ADIF / status values, e.g. '20m' -> '20M'.
+
+    Non-string inputs are coerced; empty/None -> ''.
+    """
+    b = str(band or "").strip().upper()
     if not b:
         return ""
     if b[-1].isdigit():
@@ -108,19 +115,23 @@ ANY_KEY = "ANY"
 QueueKey = tuple[str, str]
 
 
-def canon_band_key(band: Optional[str]) -> str:
-    """Canonical band component for a queue key; empty -> ANY_KEY."""
+def canon_band_key(band: Any) -> str:
+    """Canonical band component for a queue key; empty/None -> ANY_KEY."""
     b = normalize_band(band)
     return b if b else ANY_KEY
 
 
-def canon_mode_key(mode: Optional[str]) -> str:
-    """Canonical mode component for a queue key; empty/unknown -> ANY_KEY."""
+def canon_mode_key(mode: Any) -> str:
+    """Canonical mode component for a queue key.
+
+    Empty/None -> ANY_KEY. Unknown non-empty modes pass through uppercased
+    (only known Band-Activity markers are remapped, e.g. '~'->FT8, '+'->FT4).
+    """
     m = normalize_mode(mode)
     return m if m else ANY_KEY
 
 
-def queue_key(band: Optional[str], mode: Optional[str]) -> QueueKey:
+def queue_key(band: Any, mode: Any) -> QueueKey:
     return (canon_band_key(band), canon_mode_key(mode))
 
 
@@ -910,10 +921,14 @@ class CallQueue:
             )
 
         seen_keys: set[tuple[str, str]] = set()
+        raw_version = data.get("version", 4)
         try:
-            version = int(data.get("version", 4))
+            version = int(raw_version)
         except (TypeError, ValueError):
-            version = 4
+            try:
+                version = int(float(raw_version))
+            except (TypeError, ValueError):
+                version = 4
         groups = data.get("queues")
         if isinstance(groups, list):
             # v5+: one group per (band, mode) key.
@@ -934,9 +949,11 @@ class CallQueue:
                 if isinstance(items, list):
                     for raw in items:
                         _restore_item(raw, key, seen_keys)
-        if not restored and version < 5:
-            # Legacy v4 (and earlier): single global list without band/mode.
-            # Migrate into the wildcard (ANY, ANY) queue applying everywhere.
+        if not restored:
+            # Legacy v4 (and earlier): single global list without band/mode
+            # (also accepted if 'queues' is absent/empty). Migrate into the
+            # wildcard (ANY, ANY) queue applying everywhere. `version` unused.
+            _ = version
             legacy = data.get("queue")
             if isinstance(legacy, list):
                 key = (ANY_KEY, ANY_KEY)
@@ -1130,15 +1147,20 @@ class CallQueue:
     def _current_band_locked(self) -> str:
         dial = self.status.get("dial_freq")
         if dial:
-            return canon_band_key(hz_to_band(dial))
+            name = hz_to_band(dial)
+            # hz_to_band returns '20m'…'2m' in-band, else '<mhz> MHz'.
+            if not name.lower().endswith("mhz"):
+                return canon_band_key(name)
         return ANY_KEY
 
     def _current_mode_locked(self) -> str:
         return canon_mode_key(self.status.get("mode") or "")
 
     def _resolve_key_locked(self, band: Optional[str], mode: Optional[str]) -> QueueKey:
-        """Explicit key components win; missing ones fall back to current radio."""
+        """Explicit key components win; missing/empty ones fall back to current radio."""
         cur = self._current_key_locked()
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
         b = cur[0] if band is None else canon_band_key(band)
         m = cur[1] if mode is None else canon_mode_key(mode)
         return (b, m)
@@ -1237,16 +1259,25 @@ class CallQueue:
         return f"queued {call} on {key_str(key)}"
 
     def remove(self, call: str, band: Optional[str] = None, mode: Optional[str] = None) -> str:
-        """Remove call. With band+mode, only that queue; else from everywhere."""
+        """Remove call. Both band+mode -> only that queue; neither -> everywhere.
+
+        Partial key (only one of band/mode) is rejected; nothing is removed.
+        Active target is only cleared if it was removed from its own key
+        (or removal is from every queue).
+        """
         call = call.strip().upper()
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "remove needs both band and mode (or neither for all queues)"
         with self.lock:
             if band is not None and mode is not None:
                 key: Optional[QueueKey] = queue_key(band, mode)
-                removed = self._remove_call_locked(call, key=key)
+                self._remove_call_locked(call, key=key)
             else:
                 key = None
-                removed = self._remove_call_locked(call)
-            if self.active == call:
+                self._remove_call_locked(call)
+            if self.active == call and (key is None or key == self.active_key):
                 self.active = None
                 self.active_key = None
                 self.cycles_on_active = 0
@@ -1258,22 +1289,35 @@ class CallQueue:
         return f"removed {call}"
 
     def clear(self, band: Optional[str] = None, mode: Optional[str] = None) -> str:
-        """Clear one (band, mode) queue, or every queue when no key is given."""
+        """Clear one (band, mode) queue, or every queue when no key is given.
+
+        Both band+mode -> clear just that key; neither -> clear all.
+        Partial key (only one of band/mode) is rejected; nothing is cleared.
+        Active target is only cleared if it was in a cleared queue.
+        """
+        band = _norm_opt(band)
+        mode = _norm_opt(mode)
+        if (band is None) != (mode is None):
+            return "clear needs both band and mode (or neither for all queues)"
         with self.lock:
-            if band is not None and mode is not None:
+            keyed = band is not None and mode is not None
+            if keyed:
                 key = queue_key(band, mode)
                 calls = [i.call for i in self.queues.get(key, [])]
                 self.queues.pop(key, None)
                 scope = key_str(key)
             else:
+                key = None
                 calls = [i.call for items in self.queues.values() for i in items]
                 self.queues = {}
                 scope = "all queues"
             n = len(calls)
-            self.active = None
-            self.active_key = None
-            self.cycles_on_active = 0
-            self.heard_reply = False
+            # Drop active only if its own key was cleared (or all cleared).
+            if not keyed or self.active_key == key:
+                self.active = None
+                self.active_key = None
+                self.cycles_on_active = 0
+                self.heard_reply = False
             self._save_locked()
             ident = self.ident
             self.event(f"cleared {scope} ({n})")
@@ -1288,7 +1332,7 @@ class CallQueue:
         if direction not in ("up", "down"):
             return "direction must be up or down"
         with self.lock:
-            explicit = queue_key(band, mode) if (band is not None and mode is not None) else None
+            explicit = queue_key(band, mode) if (_norm_opt(band) is not None and _norm_opt(mode) is not None) else None
             key = self._find_key_with_locked(call, explicit)
             if key is None:
                 return f"{call} not in queue"
@@ -1314,7 +1358,7 @@ class CallQueue:
         except (TypeError, ValueError):
             return "index must be integer"
         with self.lock:
-            explicit = queue_key(band, mode) if (band is not None and mode is not None) else None
+            explicit = queue_key(band, mode) if (_norm_opt(band) is not None and _norm_opt(mode) is not None) else None
             key = self._find_key_with_locked(call, explicit)
             if key is None:
                 return f"{call} not in queue"
@@ -1397,8 +1441,11 @@ class CallQueue:
         """Priority for a CQ candidate. Lever matches always beat the callsign queue.
 
         Queue scoring only considers per-band/mode queues matching the current
-        band/mode (or wildcard ANY keys); higher entries score higher, and the
-        best score across matching keys wins.
+        band/mode (or wildcard ANY keys); score = 100_000 - index *within
+        each* matching queue, best score across keys wins. _matching_keys_locked
+        orders exact -> partial-wildcard -> ANY/ANY for picking `active_key`
+        and attempts; tie-breaks among equal scores fall back to recent-CQ
+        order (stable).
         """
         w = self._lever_weight_locked(dir_str)
         if w is not None:
@@ -1457,7 +1504,7 @@ class CallQueue:
         2. WSJT-X ``dx_call`` if that call is still queued
         3. Head of the queue — next station we are waiting to hear CQ
 
-        Removes the call from queues matching the current band/mode.
+        Removes the call from every queue.
         """
         with self.lock:
             dx = (self.status.get("dx_call") or "").upper()
@@ -1473,10 +1520,8 @@ class CallQueue:
                 return "nothing to skip"
             ident = self.ident
             was_active = self.active == call
-            # Drop from queues applying on the current band/mode.
-            self._remove_call_locked(
-                call, keys=[k for k in list(self.queues) if key_matches(k, cur)]
-            )
+            # Drop the call from every queue (consistent with base + drop-active).
+            self._remove_call_locked(call)
             if self.active == call:
                 self.active = None
                 self.active_key = None
@@ -1505,16 +1550,13 @@ class CallQueue:
         self._send(pack_halt_tx(ident, auto_tx_only=False))
         return "halted"
 
-    def _drop_active_locked(self, reason: str, remove_all: bool = False) -> None:
+    def _drop_active_locked(self, reason: str) -> None:
         call = self.active
         if not call:
             return
         self.event(f"{call}: {reason}")
-        if remove_all:
-            self._remove_call_locked(call)
-        else:
-            # e.g. TX-turn timeout on this band: drop only this band/mode entry.
-            self._remove_call_locked(call, key=self.active_key or self._current_key_locked())
+        # Consistent with QSO-logged / base: drop the call from every queue.
+        self._remove_call_locked(call)
         self.active = None
         self.active_key = None
         self.cycles_on_active = 0
@@ -1722,7 +1764,7 @@ class CallQueue:
             if self.active and self.active == call:
                 ident = self.ident
                 # QSO worked on this band/mode: drop them from every queue.
-                self._drop_active_locked("QSO logged — next in queue on their next CQ", remove_all=True)
+                self._drop_active_locked("QSO logged — next in queue on their next CQ")
             else:
                 # Even if we weren't the one who started it, drop them from every queue.
                 ident = self.ident
@@ -1842,7 +1884,14 @@ class CallQueue:
             if snap is None and cq:
                 target = cq["call"]
                 dir_str = cq.get("dir") or ""
-                score = self._cq_priority_score_locked(target, dir_str)
+                # Same per-band/mode gate as _try_next_queued_cq: CQ must be
+                # heard on the currently tuned band/mode (or a wildcard key).
+                cur_key = self._current_key_locked()
+                on_current = self._cq_on_current_locked(
+                    {"band": canon_band_key(band), "mode_key": canon_mode_key(mode_name)},
+                    cur_key,
+                )
+                score = self._cq_priority_score_locked(target, dir_str) if on_current else None
                 if score is not None:
                     self._roll_logged_day_locked()
                     if self.skip_b4 and (
@@ -2394,6 +2443,11 @@ refresh();
 
 def _opt_str(v: Any) -> Optional[str]:
     """Optional string field: missing/empty -> None; otherwise string."""
+    return _norm_opt(v)
+
+
+def _norm_opt(v: Any) -> Optional[str]:
+    """Normalize an optional value: None/'' -> None; else stripped string."""
     if v is None:
         return None
     s = str(v).strip()
@@ -3095,6 +3149,80 @@ def self_test() -> None:
     assert "W1ABC" not in _flat(qlg)
 
     # ----------------------------------------------------------------------
+    # Review hardening: partial keys, active consistency, type-guard, ANY.
+    # ----------------------------------------------------------------------
+
+    # reject partial keys (both-or-neither); never clear/remove everything on partial
+    qpk = CallQueue(cq_ttl=600)
+    qpk.add("W1ABC", band="20m", mode="FT8"); qpk.add("W2XYZ", band="40m", mode="FT8")
+    assert qpk.clear(band="20m").startswith("clear needs both") and len(qpk.queues) == 2
+    assert qpk.clear(mode="FT8").startswith("clear needs both") and len(qpk.queues) == 2
+    assert qpk.remove("W1ABC", band="20m").startswith("remove needs both")
+    assert qpk.remove("W1ABC", mode="FT8").startswith("remove needs both")
+    assert sum(len(v) for v in qpk.queues.values()) == 2
+    assert qpk.clear(band="20m", mode="FT8") == "cleared 1" and len(qpk.queues) == 1
+    # `add` empty band/mode -> omitted -> current radio / ANY
+    qpk.add("W9EMPTY", band="", mode="")
+    assert qpk._queued_for_current_locked("W9EMPTY")
+
+    # queue_key / canon_* type-guard non-strings
+    assert queue_key(123, 456) == ("123", "456")
+    assert queue_key(123, 45.6) == ("123", "45.6")
+    assert canon_band_key(123) == "123" and canon_mode_key(99) == "99"
+    assert canon_mode_key("FOOBAR") == "FOOBAR" and canon_mode_key("") == ANY_KEY
+
+    # out-of-band dial -> ANY band component; no status -> ANY/ANY
+    qob = CallQueue(cq_ttl=600)
+    qob.status = {"dial_freq": 432_100_000, "mode": "FT8"}
+    assert qob._current_band_locked() == ANY_KEY
+    assert CallQueue(cq_ttl=600)._current_key_locked() == (ANY_KEY, ANY_KEY)
+
+    # skip removes call from every queue (incl. active_key, even if QSY'd)
+    qsk = CallQueue(cq_ttl=600); qsk.arm(True); qsk._send = lambda p: None
+    qsk.add("W9SKIP", band="20m", mode="FT8")
+    qsk.status = {"dial_freq": 14_200_000, "mode": "FT8", "dx_call": "", "special_op": 0,
+                  "transmitting": False, "tx_enabled": False}
+    qsk.recent_cqs = [_cq_entry("W9SKIP", "20m", "~")]
+    qsk._try_next_queued_cq()
+    assert qsk.active == "W9SKIP" and qsk.active_key == ("20M", "FT8")
+    qsk.status = {"dial_freq": 7_150_000, "mode": "FT8", "dx_call": "", "special_op": 0,
+                  "transmitting": False, "tx_enabled": False}  # QSY
+    qsk.skip()
+    assert "W9SKIP" not in _flat(qsk)
+
+    # scoped clear/remove doesn't clear active on an unaffected key
+    qsc = CallQueue(cq_ttl=600); qsc.arm(True); qsc._send = lambda p: None
+    qsc.add("W1ABC", band="20m", mode="FT8"); qsc.add("W1ABC", band="40m", mode="FT8")
+    qsc.status = {"dial_freq": 14_200_000, "mode": "FT8", "dx_call": "", "special_op": 0,
+                  "transmitting": False, "tx_enabled": False}
+    qsc.recent_cqs = [_cq_entry("W1ABC", "20m", "~")]
+    qsc._try_next_queued_cq()
+    assert qsc.active == "W1ABC" and qsc.active_key == ("20M", "FT8")
+    qsc.clear(band="40m", mode="FT8"); assert qsc.active == "W1ABC"
+    qsc.clear(band="20m", mode="FT8"); assert qsc.active is None
+
+    # TX-turn timeout removes call from every queue (no leftover duplicate key)
+    qto = CallQueue(cq_ttl=600, timeout_cycles=1); qto.arm(True); qto._send = lambda p: None
+    qto.add("W9DUP", band="20m", mode="FT8"); qto.add("W9DUP", band=ANY_KEY, mode=ANY_KEY)
+    qto.status = {"dial_freq": 14_200_000, "mode": "FT8", "dx_call": "", "special_op": 0,
+                  "transmitting": False, "tx_enabled": False}
+    qto.recent_cqs = [_cq_entry("W9DUP", "20m", "~")]
+    qto._try_next_queued_cq()
+    assert qto.active == "W9DUP"
+    with qto.lock:
+        qto._drop_active_locked("timed out")
+    assert "W9DUP" not in _flat(qto)
+
+    # corrupt v5 non-string band/mode doesn't crash
+    with tempfile.TemporaryDirectory() as tdc:
+        stc = Path(tdc) / "queue.json"
+        stc.write_text(json.dumps({"version": 5, "queues": [
+            {"band": 123, "mode": 456, "items": [{"call": "W1ABC"}]}
+        ]}), encoding="utf-8")
+        qc = CallQueue(state_path=stc)
+        assert qc.load_state() == 1
+
+    # ----------------------------------------------------------------------
     # Persistence: v5 per-band schema + legacy v4 migration.
     # ----------------------------------------------------------------------
 
@@ -3139,7 +3267,11 @@ def self_test() -> None:
 
 
 def _split_opts(parts: list[str]) -> tuple[list[str], Optional[str], Optional[str]]:
-    """Pull --band X / --mode Y (or --band=X / --mode=Y) out; rest preserved."""
+    """Pull --band X / --mode Y (or --band=X / --mode=Y) out; rest preserved.
+
+    Empty values collapse to None (consistent with _opt_str); returns
+    (None, None) when a flag is absent.
+    """
     rest: list[str] = []
     band: Optional[str] = None
     mode: Optional[str] = None
@@ -3164,7 +3296,7 @@ def _split_opts(parts: list[str]) -> tuple[list[str], Optional[str], Optional[st
             continue
         rest.append(p)
         i += 1
-    return rest, band, mode
+    return rest, _norm_opt(band), _norm_opt(mode)
 
 
 def stdin_loop(q: CallQueue, stop: threading.Event) -> None:

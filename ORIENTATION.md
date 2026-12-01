@@ -14,7 +14,7 @@ queued and heard calling CQ / QRZ.
 
 ## Current capabilities (as of 2026-11-30 session)
 
-- **Per-band / per-mode queues (state v5):** one ordered wanted list per `(BAND, MODE)` key (`20M/FT8`, `40M/FT8`, `20M/FT4`, …) instead of a single global queue; `ANY/ANY` wildcard queue applies on every band/mode; legacy v4 single-queue state migrates into `ANY/ANY`. Queued calls only auto-Reply when the CQ is heard on the matching currently-tuned band/mode. add / del / up / down / reorder / clear take optional `band`/`mode`, notes, attempt counts.
+- **Per-band / per-mode queues (state v5):** one ordered wanted list per `(BAND, MODE)` key (`20M/FT8`, `40M/FT8`, `20M/FT4`, …) instead of a single global queue; `ANY` wildcard component + `ANY/ANY` wildcard queue applies on every band/mode; legacy v4 single-queue state migrates into `ANY/ANY`; canon band (`20m`→`20M`, out-of-band→ANY) + canon mode (`~`→FT8, `+`→FT4, `:`→FST4/Q65; unknown passthrough; non-string coerced). Queued calls only auto-Reply when the CQ is heard on the matching currently-tuned band/mode. add / del / up / down / reorder / clear take optional `band`/`mode`, notes, attempt counts; keyed ops require both-or-neither, partial keys rejected; `clear`/`remove` partial rejected; removal drops call from every queue; active only cleared when its own key is removed.
 - Recent CQs: dedupe per callsign, age, SNR, Δt/Δf, mode marker, message, DXCC label from Big CTY `cty.dat`, TTL (`--cq-ttl`, default 600 s, 0 = never), logged-today suppression.
 - Auto-Reply (type 4) when a queued station is decoded calling CQ/QRZ; levers for CQ directives (DX, POTA, …) with weights that outrank the callsign queue.
 - Callback mode: station calls us → pick up and stay until QSO Logged (TX-turn timeout exempt).
