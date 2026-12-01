@@ -753,6 +753,9 @@ class CallQueue:
         # CQ/QRZ directive levers (e.g. DX, POTA). Higher weight wins; any lever
         # outranks the normal callsign queue.
         self.cq_levers: list[CqLever] = []
+        # When False, event() records to self.log but does not print to stdout
+        # (used by the curses TUI, which owns the terminal).
+        self.echo: bool = True
         self.log: list[str] = []
         self.recent_cqs: list[dict[str, Any]] = []  # one entry per callsign
         self._last_decode_period = 0.0
@@ -762,7 +765,8 @@ class CallQueue:
         self.log.append(line)
         if len(self.log) > 200:
             self.log = self.log[-200:]
-        print(line, flush=True)
+        if self.echo:
+            print(line, flush=True)
 
     def _save_locked(self) -> None:
         if not self.state_path:
@@ -2617,7 +2621,144 @@ def self_test() -> None:
         assert q9.load_adif(adif_file) == 1
         assert ("WB5CXJ", "20M", "FT8") in q9.worked
 
+    # apply_command (shared by stdin loop + TUI command line)
+    qc = CallQueue(cq_ttl=600)
+    assert apply_command(qc, "") == (None, False)
+    msg, quit_now = apply_command(qc, "add W1ABC home base")
+    assert msg == "queued W1ABC" and quit_now is False
+    assert qc.queue[0].note == "home base"
+    assert apply_command(qc, "up W1ABC") == ("W1ABC already at top", False)
+    assert apply_command(qc, "down W1ABC") == ("W1ABC already at bottom", False)
+    assert apply_command(qc, "lever DX 50") == ("added lever DX=50", False)
+    assert apply_command(qc, "lever DX nope") == ("lever weight must be integer", False)
+    assert apply_command(qc, "unlever DX") == ("removed lever DX", False)
+    assert apply_command(qc, "arm") == ("armed", False) and qc.armed is True
+    assert apply_command(qc, "disarm") == ("disarmed", False) and qc.armed is False
+    assert apply_command(qc, "tx-turns 5") == ("timeout_cycles=5", False)
+    assert apply_command(qc, "cq-ttl 0") == ("cq_ttl=0", False)
+    assert apply_command(qc, "bogus") == ("unknown command", False)
+    assert apply_command(qc, "quit") == (None, True)
+    assert apply_command(qc, "status")[0].startswith("{")
+    assert apply_command(qc, "del W1ABC") == ("removed W1ABC", False)
+    assert qc.queue == []
+
+    # event echo can be silenced (TUI owns the terminal); log still recorded.
+    qecho = CallQueue(cq_ttl=600)
+    qecho.echo = False
+    qecho.event("silent event")
+    assert qecho.log and qecho.log[-1].endswith("silent event")
+
+    # TUI rendering is pure + terminal-free.
+    import tui as tui_mod
+
+    snap = {
+        "armed": True,
+        "ident": "WSJT-X",
+        "peer": ("127.0.0.1", 2238),
+        "status": {
+            "dial_freq": 14200000,
+            "band": "20m",
+            "mode": "FT8",
+            "dx_call": "",
+            "de_call": "KF0QGN",
+            "tx_enabled": True,
+            "transmitting": False,
+            "tx_message": "",
+            "special_op": "NONE",
+        },
+        "active": "W1ABC",
+        "cycles_on_active": 1,
+        "timeout_cycles": 3,
+        "cq_ttl": 600,
+        "queued_cq_style": "both",
+        "heard_reply": False,
+        "state_path": None,
+        "cty": None,
+        "logged_day": "2026-12-01",
+        "logged_today": [],
+        "cq_levers": [{"tag": "DX", "weight": 50}],
+        "queue": [{"call": "W1ABC", "note": "n", "attempts": 0, "added": 0.0}],
+        "recent_cqs": [
+            {
+                "call": "K2XYZ", "dir": "", "grid": "", "snr": -5, "dt": 0.1, "df": 1000,
+                "mode": "~", "time": 0, "low_confidence": False, "message": "CQ K2XYZ DM79",
+                "t": time.time(), "age_s": 3, "queued": False, "lever_weight": None, "lever_tag": None,
+            }
+        ],
+        "log": ["hello"],
+    }
+    st = tui_mod.TUIState()
+    lines = tui_mod.render_lines(snap, 80, 24, st)
+    assert len(lines) == 24
+    assert all(len(l) <= 80 for l in lines)
+    joined = "\n".join(lines)
+    assert "ARMED" in joined and "W1ABC" in joined and "K2XYZ" in joined
+    assert "QUEUE" in joined and "RECENT CQS" in joined and "DX=50" in joined and "hello" in joined
+    # narrow + short terminals don't crash
+    small = tui_mod.render_lines(snap, 20, 6, st)
+    assert len(small) == 6 and all(len(l) <= 20 for l in small)
+    help_lines = tui_mod.render_lines(snap, 80, 24, tui_mod.TUIState(help=True))
+    assert any("Halt Tx" in l for l in help_lines)
+    assert tui_mod.fmt_age(75) == "1m 15s" and tui_mod.fmt_age(5) == "5s"
+    assert tui_mod.mode_label("~") == "FT8"
+
     print("self-test ok")
+
+
+def apply_command(q: CallQueue, line: str) -> tuple[Optional[str], bool]:
+    """Run one stdin/TUI command line.
+
+    Returns ``(message_or_None, quit_flag)``. ``message`` is text to show the
+    user (None for an empty line). ``quit_flag`` is True for ``quit``/``exit``.
+    Shared by the stdin loop and the terminal UI command line.
+    """
+    parts = line.split()
+    if not parts:
+        return (None, False)
+    cmd = parts[0].lower()
+    if cmd in ("add", "queue") and len(parts) > 1:
+        return (q.add(parts[1], " ".join(parts[2:])), False)
+    if cmd in ("del", "rm", "remove") and len(parts) > 1:
+        return (q.remove(parts[1]), False)
+    if cmd == "up" and len(parts) > 1:
+        return (q.move(parts[1], "up"), False)
+    if cmd == "down" and len(parts) > 1:
+        return (q.move(parts[1], "down"), False)
+    if cmd == "clear":
+        return (q.clear(), False)
+    if cmd == "lever" and len(parts) > 1:
+        weight = 10
+        if len(parts) > 2:
+            try:
+                weight = int(parts[2])
+            except ValueError:
+                return ("lever weight must be integer", False)
+        return (q.add_lever(parts[1], weight), False)
+    if cmd in ("unlever", "rmlever", "dellever") and len(parts) > 1:
+        return (q.remove_lever(parts[1]), False)
+    if cmd == "arm":
+        return (q.arm(True), False)
+    if cmd == "disarm":
+        return (q.arm(False), False)
+    if cmd == "halt":
+        return (q.halt(), False)
+    if cmd == "skip":
+        return (q.skip(), False)
+    if cmd in ("cq-ttl", "cqttl") and len(parts) > 1:
+        try:
+            return (q.set_cq_ttl(int(parts[1])), False)
+        except ValueError:
+            return ("cq-ttl needs integer seconds (0 = never)", False)
+    if cmd in ("tx-turns", "txturns", "turns") and len(parts) > 1:
+        try:
+            return (q.set_timeout_cycles(int(parts[1])), False)
+        except ValueError:
+            return ("tx-turns needs integer (1, 3, or 5)", False)
+    if cmd == "status":
+        return (json.dumps(q.snapshot(), indent=2, default=str), False)
+    if cmd in ("quit", "exit"):
+        return (None, True)
+    return ("unknown command", False)
 
 
 def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
@@ -2629,56 +2770,12 @@ def stdin_loop(q: CallQueue, stop: threading.Event) -> None:
         line = sys.stdin.readline()
         if not line:
             break
-        parts = line.split()
-        if not parts:
-            continue
-        cmd = parts[0].lower()
-        if cmd in ("add", "queue") and len(parts) > 1:
-            print(q.add(parts[1], " ".join(parts[2:])))
-        elif cmd in ("del", "rm", "remove") and len(parts) > 1:
-            print(q.remove(parts[1]))
-        elif cmd == "up" and len(parts) > 1:
-            print(q.move(parts[1], "up"))
-        elif cmd == "down" and len(parts) > 1:
-            print(q.move(parts[1], "down"))
-        elif cmd == "clear":
-            print(q.clear())
-        elif cmd == "lever" and len(parts) > 1:
-            weight = 10
-            if len(parts) > 2:
-                try:
-                    weight = int(parts[2])
-                except ValueError:
-                    print("lever weight must be integer")
-                    continue
-            print(q.add_lever(parts[1], weight))
-        elif cmd in ("unlever", "rmlever", "dellever") and len(parts) > 1:
-            print(q.remove_lever(parts[1]))
-        elif cmd == "arm":
-            print(q.arm(True))
-        elif cmd == "disarm":
-            print(q.arm(False))
-        elif cmd == "halt":
-            print(q.halt())
-        elif cmd == "skip":
-            print(q.skip())
-        elif cmd in ("cq-ttl", "cqttl") and len(parts) > 1:
-            try:
-                print(q.set_cq_ttl(int(parts[1])))
-            except ValueError:
-                print("cq-ttl needs integer seconds (0 = never)")
-        elif cmd in ("tx-turns", "txturns", "turns") and len(parts) > 1:
-            try:
-                print(q.set_timeout_cycles(int(parts[1])))
-            except ValueError:
-                print("tx-turns needs integer (1, 3, or 5)")
-        elif cmd == "status":
-            print(json.dumps(q.snapshot(), indent=2, default=str))
-        elif cmd in ("quit", "exit"):
+        msg, quit_now = apply_command(q, line)
+        if msg is not None:
+            print(msg)
+        if quit_now:
             stop.set()
             break
-        else:
-            print("unknown command")
 
 
 def main() -> int:
@@ -2732,6 +2829,11 @@ def main() -> int:
         help="do not load or save the queue across restarts",
     )
     p.add_argument("--self-test", action="store_true", help="verify UDP packing and exit")
+    p.add_argument(
+        "--tui",
+        action="store_true",
+        help="run an interactive terminal UI (curses) instead of the stdin loop + web UI",
+    )
     args = p.parse_args()
     if args.self_test:
         self_test()
@@ -2749,6 +2851,8 @@ def main() -> int:
         bands=set(b for b in args.bands.split(",") if b and b.strip()) or None,
         modes=set(m for m in args.modes.split(",") if m and m.strip()) or None,
     )
+    # In TUI mode the curses UI owns the terminal; don't print events to stdout.
+    q.echo = not args.tui
     q.load_state()
     adif_paths = resolve_adif_paths(args.adif)
     adif_added = 0
@@ -2758,27 +2862,45 @@ def main() -> int:
     sock = open_socket(args.bind, args.port, multicast)
     stop = threading.Event()
 
-    host, http_port = args.http.rsplit(":", 1)
-    httpd = ThreadingHTTPServer((host, int(http_port)), make_handler(q))
-    threads = [
-        threading.Thread(target=udp_loop, args=(q, sock, stop), daemon=True),
-        threading.Thread(target=httpd.serve_forever, daemon=True),
-    ]
-    for t in threads:
-        t.start()
-    q.event(
+    udp_thread = threading.Thread(target=udp_loop, args=(q, sock, stop), daemon=True)
+    udp_thread.start()
+
+    listening = (
         f"listening UDP {args.bind}:{args.port}"
         + (f" multicast {multicast}" if multicast else " unicast")
-        + f"  UI http://{args.http}  (disarmed)"
     )
-    if state_path:
-        q.event(f"queue state {state_path}")
-    else:
-        q.event("queue persistence off (--no-state)")
+    state_msg = f"queue state {state_path}" if state_path else "queue persistence off (--no-state)"
     if cty:
-        q.event(f"cty.dat {cty.path} ({len(cty.prefixes)} prefixes, {len(cty.exact)} exact)")
+        cty_msg = f"cty.dat {cty.path} ({len(cty.prefixes)} prefixes, {len(cty.exact)} exact)"
     else:
-        q.event("cty.dat not found — DXCC column disabled")
+        cty_msg = "cty.dat not found — DXCC column disabled"
+
+    if args.tui:
+        q.event(listening + "  TUI (terminal)  (disarmed)")
+        q.event(state_msg)
+        q.event(cty_msg)
+        import tui as tui_mod
+
+        tui_error: Optional[BaseException] = None
+        try:
+            tui_mod.run_tui(q, sock, stop, apply_command)
+        except KeyboardInterrupt:
+            pass
+        except Exception as exc:  # noqa: BLE001 — restore happens in curses.wrapper
+            tui_error = exc
+            print(f"TUI error: {exc}", file=sys.stderr)
+        stop.set()
+        sock.close()
+        return 1 if tui_error else 0
+
+    httpd = ThreadingHTTPServer(
+        (args.http.rsplit(":", 1)[0], int(args.http.rsplit(":", 1)[1])),
+        make_handler(q),
+    )
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    q.event(listening + f"  UI http://{args.http}  (disarmed)")
+    q.event(state_msg)
+    q.event(cty_msg)
     try:
         stdin_loop(q, stop)
     except KeyboardInterrupt:

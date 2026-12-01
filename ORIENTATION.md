@@ -21,11 +21,13 @@ queued and heard calling CQ / QRZ.
 - TX-turn watchdog (1/3/5) → Halt Tx; Skip current; Halt Tx + disarm.
 - Worked-before set keyed `(call, band, mode)`; persisted to queue state file (version 4: `worked` + `worked_days`) — cross-restart persistence added 2026-11-30; **ADIF load added 2026-12-01** with once-per-UTC-day-per-band dedupe via `worked_days` key `(call, band, YYYY-MM-DD)`; `--call-b4` allows re-calling today.
 - **Band / mode watch (added 2026-11-30):** `--bands` (e.g. `20m,40m`) and `--modes` (e.g. `FT8,FT4`) gate auto-Reply and callbacks; default = all.
+- **Terminal UI (TUI, added 2026-12-01):** `python3 queue.py --tui` runs a stdlib-`curses` full-screen UI (`tui.py`) on the same `CallQueue`, instead of stdin loop + web UI; no HTTP server. `--tui` silences `q.event` stdout (sets `q.echo=False`); events still go to `q.log`. Shared `apply_command(q, line) -> (message|None, quit)` powers both the stdin loop and TUI `:` command line. Pure `tui.render_lines(snap, width, height, TUIState)` is unit-tested in `queue.py --self-test`.
 - **ADIF worked-before (added 2026-12-01):** `--adif PATH` or auto-detect `*.adif`; `mark_worked()` enforces once-per-UTC-day-per-band; `parse_adif_records()` splits on `<EOR>`, fields `<TAG:LEN>VALUE`.
 
 ## Architecture
 
-- `queue.py` (~2760 lines, stdlib only) — protocol + state machine + HTTP UI + stdin loop.
+- `queue.py` (~2900 lines, stdlib only) — protocol + state machine + HTTP UI + stdin loop + `apply_command`.
+- `tui.py` (stdlib `curses`, no third-party) — terminal UI for `--tui`; pure `render_lines()` + curses loop `run_tui()`.
 - `udp_fanout.py` — unicast fan-out for Linux/CachyOS multicast-loopback-broken setups; WSJT-X → 127.0.0.1:2237 → consumers :2238 (GridTracker) + :2239 (queue); Replies relayed back to WSJT-X source.
 - `run.sh` / `run-fg.sh` / `fix-wsjtx-udp-lo.sh` / `cr-alert.example.sh` — launch helpers and GridTracker alert hook example.
 - `README.md` — user docs; also rendered into the Web UI help panel via `readme_to_help_html()`.
@@ -63,7 +65,7 @@ queued and heard calling CQ / QRZ.
 ### Testing
 
 - `python3 queue.py --self-test` — pack/unpack checks, queue logic, levers, callbacks, skip, state persistence, watch, worked set, ADIF parsing/loading. Must pass before any protocol change is accepted.
-- `python3 -m py_compile queue.py udp_fanout.py`.
+- `python3 -m py_compile queue.py tui.py udp_fanout.py`.
 
 ## Roadmap / known gaps (expansion ideas)
 
