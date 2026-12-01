@@ -52,6 +52,7 @@ queued and heard calling CQ / QRZ.
 - Web UI: ThreadingHTTPServer on `--http` (default 127.0.0.1:8765); endpoints under `/api/...`; README rendered to HTML for help panel.
 - Stdin commands: add/del/rm/remove/up/down/clear/lever/unlever/arm/disarm/halt/skip/tx-turns/cq-ttl/status/quit.
 - Worked-before day-dedupe: `mark_worked(call, band, mode, day)` keys on `(CALL, BAND, YYYY-MM-DD)` stored in `worked_days`; runtime (type-5) marks use current UTC day, ADIF marks use the record's QSO date. B4 check uses `_was_worked_today()`.
+- **Gotcha:** `q.lock` is a plain `threading.Lock` (NOT reentrant) — never call another `q.*` method that acquires the lock while holding it (e.g. don't call `_try_next_queued_cq()` inside `with q.lock:` in tests). This caused a self-test deadlock on 2026-12-01.
 
 ### Operational gotchas (CachyOS / Linux)
 
