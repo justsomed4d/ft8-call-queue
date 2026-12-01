@@ -20,6 +20,11 @@ use std::fmt;
 
 pub mod wav;
 
+/// TCI (Transceiver Control Interface) client for WebSocket-connected
+/// SDR servers (e.g. AetherSDR). Gated behind the `tci` feature.
+#[cfg(feature = "tci")]
+pub mod tci;
+
 pub use ft8_engine::{Mode, SubtractionOrder};
 
 /// Nominal sample rate used internally by the engine; other rates are
