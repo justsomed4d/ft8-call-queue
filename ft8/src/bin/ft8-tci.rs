@@ -25,15 +25,16 @@
 //! Commands can be sent to the TCI server via stdin:
 //!   vfo <freq>        set VFO frequency (Hz)
 //!   modulation <mode> set modulation mode (e.g. DIGU)
-//!   trx true|false    PTT on/off (requires arm)
+//!   trx true|false    PTT on/off (TCI audio source, requires arm)
 //!   arm               enable TX arming
 //!   disarm            disable TX arming
+//!   halt              unkey + stop audio
 //!   quit              exit
 
 use std::process::ExitCode;
 
+use ft8_queue_engine::tci::{self, TciCommand, TciConfig, TciEvent, TrxSource};
 use ft8_queue_engine::{Mode, NATIVE_SAMPLE_RATE};
-use ft8_queue_engine::tci::{self, TciCommand, TciConfig, TciEvent};
 
 fn main() -> ExitCode {
     match run() {
@@ -147,10 +148,7 @@ fn run() -> Result<(), String> {
     rt.block_on(async_main(tci_config, config))
 }
 
-async fn async_main(
-    tci_config: TciConfig,
-    args: Args,
-) -> Result<(), String> {
+async fn async_main(tci_config: TciConfig, args: Args) -> Result<(), String> {
     let (mut handle, _task) = tci::connect(tci_config.clone())
         .await
         .map_err(|e| format!("connect: {e}"))?;
@@ -218,6 +216,18 @@ async fn async_main(
                     Some(TciEvent::Trx { state }) => {
                         eprintln!("ft8-tci: PTT = {state}");
                     }
+                    Some(TciEvent::TxEnable { enabled }) => {
+                        eprintln!("ft8-tci: tx_enable = {enabled}");
+                    }
+                    Some(TciEvent::ReceiveOnly { receive_only }) => {
+                        eprintln!("ft8-tci: receive_only = {receive_only}");
+                    }
+                    Some(TciEvent::Ready { protocol }) => {
+                        eprintln!("ft8-tci: ready (protocol {protocol})");
+                    }
+                    Some(TciEvent::AudioStop) => {
+                        eprintln!("ft8-tci: audio stopped");
+                    }
                     Some(TciEvent::Error(s)) => {
                         eprintln!("ft8-tci: error: {s}");
                     }
@@ -255,10 +265,7 @@ async fn async_main(
 }
 
 /// Handle a stdin command. Returns true if the program should exit.
-fn handle_stdin_command(
-    handle: &tci::TciHandle,
-    line: &str,
-) -> Result<bool, String> {
+fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, String> {
     let line = line.trim();
     if line.is_empty() {
         return Ok(false);
@@ -266,7 +273,7 @@ fn handle_stdin_command(
 
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts[0] {
-        "quit" | "exit" | "q" => return Ok(true),
+        "quit" | "exit" | "q" => Ok(true),
         "help" | "?" => {
             print_help();
             Ok(false)
@@ -303,16 +310,35 @@ fn handle_stdin_command(
             let state = parts[1].eq_ignore_ascii_case("true");
             handle
                 .command_tx
-                .send(TciCommand::Trx { state })
+                .send(TciCommand::Trx {
+                    state,
+                    source: TrxSource::Tci,
+                })
                 .map_err(|e| format!("send trx: {e}"))?;
             Ok(false)
         }
         "arm" => {
+            handle
+                .command_tx
+                .send(TciCommand::SetArmed { armed: true })
+                .map_err(|e| format!("send arm: {e}"))?;
             eprintln!("ft8-tci: armed (TX allowed)");
             Ok(false)
         }
         "disarm" => {
+            handle
+                .command_tx
+                .send(TciCommand::SetArmed { armed: false })
+                .map_err(|e| format!("send disarm: {e}"))?;
             eprintln!("ft8-tci: disarmed (TX blocked)");
+            Ok(false)
+        }
+        "halt" => {
+            handle
+                .command_tx
+                .send(TciCommand::Halt)
+                .map_err(|e| format!("send halt: {e}"))?;
+            eprintln!("ft8-tci: halt (unkey + stop audio)");
             Ok(false)
         }
         _ => {
@@ -339,8 +365,8 @@ fn print_help() {
     println!("  --msg MESSAGE      message to encode (requires --arm)");
     println!("  -h, --help         show this help");
     println!();
-    println!("Stdin commands: vfo <freq>, modulation <mode>, trx true|false,");
-    println!("                arm, disarm, quit");
+    println!("Stdin commands: vfo <freq>, modulation <mode>, trx true|false (TCI audio),");
+    println!("                arm, disarm, halt, quit");
 }
 
 // Minimal async line reader for stdin.
