@@ -220,6 +220,34 @@ On startup the companion also loads worked-before marks from WSJT-X's ADIF log (
 
 Control messages are sent to the source address/port of the last datagram from that WSJT-X instance, which is required by the protocol.
 
+## TCI (Transceiver Control Interface) — optional radio path
+
+In addition to the WSJT-X UDP path, the companion can drive a Flex radio
+directly through AetherSDR's TCI server. The Rust `ft8-queue-engine` crate
+(`ft8/`) includes an optional `tci` feature that adds a WebSocket TCI client:
+
+```bash
+cd ft8
+cargo build --features tci
+cargo run --release --features tci --bin ft8-tci -- --host 127.0.0.1 --port 50001 --mode FT8 --my-call K1ABC --arm
+```
+
+The TCI client connects to `ws://<host>:<port>` (AetherSDR defaults to port
+50001), sends CAT commands (VFO frequency, DIGU modulation, PTT/trx, split,
+drive), receives RX audio over binary WebSocket frames, and decodes FT8/FT4
+on proper UTC slot boundaries using `Session::decode_window`. TX audio from
+`Session::encode_message` can be sent on the next TX slot when armed.
+
+**UDP and TCI can coexist:** `queue.py` keeps consuming WSJT-X UDP (Reply /
+Halt / Highlight) while `ft8-tci` provides a separate TCI path for direct
+Flex radio control via AetherSDR. Use whichever fits your setup, or both.
+
+TX is gated behind an explicit `--arm` flag — no auto-keying without arming.
+This is an attended operating aid; stay at the radio.
+
+See [`ft8/README.md`](ft8/README.md) for the full `ft8-tci` CLI reference and
+the implemented TCI command subset.
+
 ## What this is not
 
 It will not change band or mode, will not press Enable Tx to call CQ, and will not call a station that is mid-QSO with someone else (WSJT-X only accepts Reply for CQ/QRZ, or, in JTDX, whatever **Accept UDP Reply Message** allows). It is not a replacement for [WSJT-Z](https://github.com/sq9fve/wsjt-z) Auto Call or for WSJT-X 3.0 **Wait and Call** (one DX Call, up to three tries). Those existing options are discussed in the research write-up that accompanies this skeleton.
