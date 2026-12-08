@@ -9,5 +9,26 @@ readme = "README.md"
 [dependencies]
 ft8-engine = "0.5"
 
+[features]
+tci = ["tokio", "tokio-tungstenite", "futures"]
+
+[dependencies.tokio]
+optional = true
+version = "1"
+features = ["full"]
+
+[dependencies.tokio-tungstenite]
+optional = true
+version = "0.20"
+
+[dependencies.futures]
+optional = true
+version = "0.3"
+
+[[bin]]
+name = "ft8-tci"
+path = "src/bin/ft8-tci.rs"
+required-features = ["tci"]
+
 [profile.release]
 opt-level = 3

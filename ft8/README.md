@@ -32,6 +32,61 @@ let audio = session.encode_message("CQ K1ABC FN42", 1500.0, NATIVE_SAMPLE_RATE)?
 - `ft8_queue_engine::wav::{read, parse, write_pcm16, write_pcm16_file}` —
   strict **mono** WAV (PCM 8/16/24/32 + float in; 16-bit PCM out).
 
+## TCI (Transceiver Control Interface) — optional `tci` feature
+
+The crate can optionally connect to a TCI server (e.g. AetherSDR on
+`ws://127.0.0.1:50001`) over WebSocket, bridging CAT control and audio with
+the FT8/FT4 session. Enable with:
+
+```bash
+cargo build --features tci
+cargo run --release --features tci --bin ft8-tci -- --help
+```
+
+The `tci` feature adds `tokio`, `tokio-tungstenite`, and `futures` as
+optional dependencies. The core crate remains dependency-light without it.
+
+### `ft8-tci` CLI
+
+```
+ft8-tci [options]
+  --host HOST        TCI server host (default: 127.0.0.1)
+  --port PORT        TCI server port (default: 50001)
+  --mode FT8|FT4     operating mode (default: FT8)
+  --my-call CALL     your callsign; enables a-priori (AP) decoding
+  --depth N          decode depth 1-3 (default: 2)
+  --freq HZ          TX audio frequency / VFO dial freq (default: 1500)
+  --vfo FREQ         set VFO dial frequency on connect (default: 14074000)
+  --arm              enable TX arming (attended TX safety)
+  --msg MESSAGE      encode a message for TX (requires --arm)
+  -h, --help         show this help
+```
+
+Decodes print to stdout as `SNR_dB dt_s freq_Hz message [AP]`.
+Stdin commands: `vfo <freq>`, `modulation <mode>`, `trx true|false`,
+`arm`, `disarm`, `quit`.
+
+### Implemented TCI commands (subset)
+
+| Command | Wire format | Purpose |
+|---------|-------------|---------|
+| VFO freq | `vfo:0,0,<hz>;` | Set dial frequency |
+| VFO query | `vfo:0,0;` | Query dial frequency |
+| Modulation | `modulation:0,DIGU;` | Set mode (DIGU for FT8/FT4) |
+| PTT/trx | `trx:0,true\|false;` | Key / unkey transmitter |
+| Split | `split_enable:0,true\|false;` | Split operation |
+| Drive | `drive:<level>;` | TX drive level (0.0–1.0) |
+| Audio start | `audio_start:0;` | Start RX audio stream |
+| Audio stop | `audio_stop:0;` | Stop RX audio stream |
+| Sample rate | `audio_samplerate:<rate>;` | Set audio sample rate |
+
+### Safety
+
+TX is gated behind an explicit `arm` flag — no auto-keying without arming.
+`--arm` must be passed (or `arm` typed at the stdin prompt) before any
+transmit command is accepted. This is an **attended** operating aid; stay at
+the radio.
+
 ## CLI
 
 ```bash
