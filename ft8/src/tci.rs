@@ -653,47 +653,61 @@ mod async_impl {
 
     type WsStream = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-    /// Handle returned by [`connect`]: send commands, receive events and decodes.
-    pub struct TciHandle {
-        /// Send text commands to the TCI server.
-        pub command_tx: mpsc::UnboundedSender<TciCommand>,
-        /// Send binary audio frames to the TCI server (TX audio).
-        pub audio_tx: mpsc::UnboundedSender<Vec<u8>>,
-        /// Receive events from the TCI server.
-        pub event_rx: mpsc::UnboundedReceiver<TciEvent>,
-        /// Receive decodes from the FT8/FT4 session.
-        pub decode_rx: mpsc::UnboundedReceiver<Vec<Decode>>,
+    /// Capacity of the bounded command / audio / event / decode channels.
+    const CHANNEL_CAP: usize = 256;
+    /// Timeout applied to every WebSocket send.
+    const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Timeout for establishing a WebSocket connection.
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Reconnect backoff bounds.
+    const BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+    const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+    type Sink = futures::stream::SplitSink<WsStream, Message>;
+    type Stream = futures::stream::SplitStream<WsStream>;
+
+    /// `sink.send_t(msg)`: send with a timeout so a stalled peer cannot hang the task.
+    trait TimedSend {
+        async fn send_t(&mut self, msg: Message) -> Result<(), String>;
     }
 
-    /// Connect to the TCI server and run the WebSocket loop in the background.
+    impl TimedSend for Sink {
+        async fn send_t(&mut self, msg: Message) -> Result<(), String> {
+            match tokio::time::timeout(SEND_TIMEOUT, self.send(msg)).await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err("send timed out".to_string()),
+            }
+        }
+    }
+
+    /// Handle returned by [`connect`]: send commands, receive events and decodes.
     ///
-    /// Returns a handle for interacting with the connection plus a
-    /// `JoinHandle` for the background task. Await the `JoinHandle` to wait
-    /// for the connection to terminate.
-    pub async fn connect(
-        config: TciConfig,
-    ) -> Result<(TciHandle, tokio::task::JoinHandle<Result<(), TciError>>), TciError> {
+    /// All channels are bounded. Use `try_send` on the senders; a full queue
+    /// means the connection is stalled and the message is rejected rather than
+    /// buffered without limit. Events/decodes are dropped if the consumer lags.
+    pub struct TciHandle {
+        /// Send text commands to the TCI server.
+        pub command_tx: mpsc::Sender<TciCommand>,
+        /// Send binary audio frames to the TCI server (TX audio).
+        pub audio_tx: mpsc::Sender<Vec<u8>>,
+        /// Receive events from the TCI server.
+        pub event_rx: mpsc::Receiver<TciEvent>,
+        /// Receive decodes from the FT8/FT4 session.
+        pub decode_rx: mpsc::Receiver<Vec<Decode>>,
+    }
+
+    /// Open a WebSocket and send the init sequence.
+    async fn open_session(config: &TciConfig) -> Result<(Sink, Stream), TciError> {
         let url = format!("ws://{}:{}", config.host, config.port);
-
-        let (ws_stream, _) = connect_async(url)
+        let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url))
             .await
+            .map_err(|_| TciError::Connection("connect timed out".into()))?
             .map_err(|e| TciError::Connection(e.to_string()))?;
+        let (mut sink, stream) = ws_stream.split();
 
-        let (mut sink, mut stream) = ws_stream.split();
-
-        let (command_tx, mut command_rx) = mpsc::unbounded_channel::<TciCommand>();
-        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<TciEvent>();
-        let (decode_tx, decode_rx) = mpsc::unbounded_channel::<Vec<Decode>>();
-
-        let mut client = TciClient::new(config.clone());
-
-        // Send initialization commands: request int16 mono audio, sample rate,
-        // modulation, then start audio.
+        // Request int16 mono audio, sample rate, modulation, then start audio.
         let init_cmds = [
-            TciCommand::AudioStreamSampleType {
-                type_: "int16",
-            },
+            TciCommand::AudioStreamSampleType { type_: "int16" },
             TciCommand::AudioStreamChannels { channels: 1 },
             TciCommand::AudioSampleRate {
                 rate: config.sample_rate,
@@ -709,32 +723,88 @@ mod async_impl {
             let wire = cmd
                 .to_wire()
                 .ok_or_else(|| TciError::Protocol("invalid init command".into()))?;
-            sink.send(Message::Text(wire))
+            sink.send_t(Message::Text(wire))
                 .await
-                .map_err(|e| TciError::Send(e.to_string()))?;
+                .map_err(TciError::Send)?;
         }
+        Ok((sink, stream))
+    }
 
-        let event_tx_for_disconnect = event_tx.clone();
+    /// Connect to the TCI server and run the WebSocket loop in the background.
+    ///
+    /// The first connection failure is returned. After that the background task
+    /// reconnects automatically with exponential backoff (1s..30s) until the
+    /// handle's `command_tx` is dropped. Each reconnect starts **disarmed** and
+    /// unkeyed. `Disconnected` / `Connected` events mark each cycle.
+    pub async fn connect(
+        config: TciConfig,
+    ) -> Result<(TciHandle, tokio::task::JoinHandle<Result<(), TciError>>), TciError> {
+        let (sink, stream) = open_session(&config).await?;
+
+        let (command_tx, mut command_rx) = mpsc::channel::<TciCommand>(CHANNEL_CAP);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAP);
+        let (event_tx, event_rx) = mpsc::channel::<TciEvent>(CHANNEL_CAP);
+        let (decode_tx, decode_rx) = mpsc::channel::<Vec<Decode>>(CHANNEL_CAP);
+
         let task = tokio::spawn(async move {
-            let result = run_loop(
-                &mut sink,
-                &mut stream,
-                &mut command_rx,
-                &mut audio_rx,
-                event_tx,
-                decode_tx,
-                &mut client,
-            )
-            .await;
-            // Always unkey + stop audio on exit.
-            let _ = sink
-                .send(Message::Text(format!("trx:{TCI_RX},false;")))
+            let mut conn = Some((sink, stream));
+            let mut backoff = BACKOFF_MIN;
+            loop {
+                let (mut sink, mut stream) = match conn.take() {
+                    Some(c) => c,
+                    None => match open_session(&config).await {
+                        Ok(c) => {
+                            backoff = BACKOFF_MIN;
+                            c
+                        }
+                        Err(e) => {
+                            let _ = event_tx.try_send(TciEvent::Error(format!(
+                                "reconnect failed: {e}; retrying in {}s",
+                                backoff.as_secs()
+                            )));
+                            // Stop retrying once the caller has gone away.
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                _ = command_tx_closed(&mut command_rx) => {
+                                    return Ok(());
+                                }
+                            }
+                            backoff = (backoff * 2).min(BACKOFF_MAX);
+                            continue;
+                        }
+                    },
+                };
+                // Fresh client per connection: disarmed, unkeyed.
+                let mut client = TciClient::new(config.clone());
+                let result = run_loop(
+                    &mut sink,
+                    &mut stream,
+                    &mut command_rx,
+                    &mut audio_rx,
+                    &event_tx,
+                    &decode_tx,
+                    &mut client,
+                )
                 .await;
-            let _ = sink
-                .send(Message::Text(format!("audio_stop:{TCI_RX};")))
-                .await;
-            let _ = event_tx_for_disconnect.send(TciEvent::Disconnected);
-            result
+                // Always unkey + stop audio on exit.
+                let _ = sink
+                    .send_t(Message::Text(format!("trx:{TCI_RX},false;")))
+                    .await;
+                let _ = sink
+                    .send_t(Message::Text(format!("audio_stop:{TCI_RX};")))
+                    .await;
+                let _ = event_tx.try_send(TciEvent::Disconnected);
+                match result {
+                    Ok(true) => return Ok(()), // caller dropped the handle
+                    Ok(false) => {}
+                    Err(e) => {
+                        let _ = event_tx
+                            .try_send(TciEvent::Error(format!("connection error: {e}")));
+                    }
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
         });
 
         let handle = TciHandle {
@@ -747,15 +817,21 @@ mod async_impl {
         Ok((handle, task))
     }
 
+    /// Resolves when the command sender side has been dropped (queued
+    /// commands are discarded: nothing should be replayed after a reconnect).
+    async fn command_tx_closed(rx: &mut mpsc::Receiver<TciCommand>) {
+        while rx.recv().await.is_some() {}
+    }
+
     /// Sleep `secs`, but react to `SetArmed{false}` / `Halt` immediately by
     /// unkeying. Returns Ok(true) if the TX was cancelled. Other commands that
     /// arrive meanwhile are dropped except harmless non-TX ones, which are sent.
     async fn interruptible_sleep(
         secs: f32,
-        command_rx: &mut mpsc::UnboundedReceiver<TciCommand>,
+        command_rx: &mut mpsc::Receiver<TciCommand>,
         client: &mut TciClient,
-        sink: &mut futures::stream::SplitSink<WsStream, Message>,
-        event_tx: &mpsc::UnboundedSender<TciEvent>,
+        sink: &mut Sink,
+        event_tx: &mpsc::Sender<TciEvent>,
     ) -> Result<bool, TciError> {
         let sleep = tokio::time::sleep(std::time::Duration::from_secs_f32(secs.max(0.0)));
         tokio::pin!(sleep);
@@ -770,15 +846,15 @@ mod async_impl {
                             if let TciCommand::SetArmed { armed } = c {
                                 client.set_armed(armed);
                             }
-                            sink.send(Message::Text(format!("trx:{TCI_RX},false;")))
+                            sink.send_t(Message::Text(format!("trx:{TCI_RX},false;")))
                                 .await
-                                .map_err(|e| TciError::Send(e.to_string()))?;
+                                .map_err(TciError::Send)?;
                             client.set_transmitting(false);
-                            let _ = event_tx.send(TciEvent::Trx { state: false });
+                            let _ = event_tx.try_send(TciEvent::Trx { state: false });
                             return Ok(true);
                         }
                         Some(_) => {
-                            let _ = event_tx.send(TciEvent::Error(
+                            let _ = event_tx.try_send(TciEvent::Error(
                                 "command ignored: TX in progress".into(),
                             ));
                         }
@@ -789,15 +865,15 @@ mod async_impl {
     }
 
     async fn run_loop(
-        sink: &mut futures::stream::SplitSink<WsStream, Message>,
-        stream: &mut futures::stream::SplitStream<WsStream>,
-        command_rx: &mut mpsc::UnboundedReceiver<TciCommand>,
-        audio_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
-        event_tx: mpsc::UnboundedSender<TciEvent>,
-        decode_tx: mpsc::UnboundedSender<Vec<Decode>>,
+        sink: &mut Sink,
+        stream: &mut Stream,
+        command_rx: &mut mpsc::Receiver<TciCommand>,
+        audio_rx: &mut mpsc::Receiver<Vec<u8>>,
+        event_tx: &mpsc::Sender<TciEvent>,
+        decode_tx: &mpsc::Sender<Vec<Decode>>,
         client: &mut TciClient,
-    ) -> Result<(), TciError> {
-        let _ = event_tx.send(TciEvent::Connected);
+    ) -> Result<bool, TciError> {
+        let _ = event_tx.try_send(TciEvent::Connected);
 
         loop {
             tokio::select! {
@@ -820,7 +896,7 @@ mod async_impl {
                                         }
                                         _ => {}
                                     }
-                                    let _ = event_tx.send(event.clone());
+                                    let _ = event_tx.try_send(event.clone());
                                 }
                             }
                             Message::Binary(bytes) => {
@@ -837,16 +913,16 @@ mod async_impl {
                                                 let decodes =
                                                     client.feed_rx_audio(&samples);
                                                 if !decodes.is_empty() {
-                                                    let _ = decode_tx.send(decodes);
+                                                    let _ = decode_tx.try_send(decodes);
                                                 }
                                             }
-                                            let _ = event_tx.send(TciEvent::AudioRx);
+                                            let _ = event_tx.try_send(TciEvent::AudioRx);
                                         }
                                     }
                                 }
                             }
                             Message::Close(_) => {
-                                return Ok(());
+                                return Ok(false);
                             }
                             Message::Ping(_) => {
                                 // tungstenite auto-responds; ignore.
@@ -858,12 +934,14 @@ mod async_impl {
                             return Err(TciError::Recv(e.to_string()));
                         }
                         None => {
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                 }
                 // Outgoing text commands from the caller.
-                Some(cmd) = command_rx.recv() => {
+                cmd = command_rx.recv() => {
+                    // Handle dropped: shut down (caller unkeys on exit).
+                    let Some(cmd) = cmd else { return Ok(true) };
                     // Arm-gate TX commands.
                     let is_tx_cmd = matches!(
                         &cmd,
@@ -872,7 +950,7 @@ mod async_impl {
                             | TciCommand::TxMessage { .. }
                     );
                     if is_tx_cmd && !client.tx_allowed() {
-                        let _ = event_tx.send(TciEvent::Error(
+                        let _ = event_tx.try_send(TciEvent::Error(
                             "TX not permitted (not armed / receive-only / transmitting)".into()
                         ));
                         continue;
@@ -882,11 +960,11 @@ mod async_impl {
                             client.set_armed(armed);
                             if !armed {
                                 // Disarming must also unkey and stop any TX audio.
-                                sink.send(Message::Text(format!("trx:{TCI_RX},false;")))
+                                sink.send_t(Message::Text(format!("trx:{TCI_RX},false;")))
                                     .await
-                                    .map_err(|e| TciError::Send(e.to_string()))?;
+                                    .map_err(TciError::Send)?;
                             }
-                            let _ = event_tx.send(TciEvent::Trx {
+                            let _ = event_tx.try_send(TciEvent::Trx {
                                 state: client.is_transmitting(),
                             });
                         }
@@ -895,7 +973,7 @@ mod async_impl {
                             let audio = match client.encode_tx(&message, freq_hz) {
                                 Ok(a) => a,
                                 Err(e) => {
-                                    let _ = event_tx.send(TciEvent::Error(format!(
+                                    let _ = event_tx.try_send(TciEvent::Error(format!(
                                         "encode failed: {e}"
                                     )));
                                     continue;
@@ -907,11 +985,11 @@ mod async_impl {
                             let next_slot = client.next_tx_slot_f32();
                             let now = TciClient::utc_seconds_now_f32();
                             let wait_secs = (next_slot - now).rem_euclid(86400.0);
-                            if interruptible_sleep(wait_secs, command_rx, client, sink, &event_tx).await? {
+                            if interruptible_sleep(wait_secs, command_rx, client, sink, event_tx).await? {
                                 continue;
                             }
                             if !client.tx_permitted() {
-                                let _ = event_tx.send(TciEvent::Error(
+                                let _ = event_tx.try_send(TciEvent::Error(
                                     "TX no longer permitted at slot start".into(),
                                 ));
                                 continue;
@@ -926,40 +1004,47 @@ mod async_impl {
                             .ok_or_else(|| {
                                 TciError::Protocol("invalid trx command".into())
                             })?;
-                            sink.send(Message::Text(wire))
+                            sink.send_t(Message::Text(wire))
                                 .await
-                                .map_err(|e| TciError::Send(e.to_string()))?;
+                                .map_err(TciError::Send)?;
                             client.set_transmitting(true);
-                            let _ = event_tx.send(TciEvent::Trx { state: true });
+                            let _ = event_tx.try_send(TciEvent::Trx { state: true });
 
                             let frame =
                                 build_tx_audio_frame(client.audio_sample_rate, &audio);
-                            sink.send(Message::Binary(frame))
+                            sink.send_t(Message::Binary(frame))
                                 .await
-                                .map_err(|e| TciError::Send(e.to_string()))?;
+                                .map_err(TciError::Send)?;
 
                             // Wait for the audio duration (interruptible), then unkey.
                             let duration_secs =
                                 audio.len() as f32 / client.audio_sample_rate as f32;
-                            if interruptible_sleep(duration_secs, command_rx, client, sink, &event_tx).await? {
+                            if interruptible_sleep(duration_secs, command_rx, client, sink, event_tx).await? {
                                 continue;
                             }
 
                             let _ = sink
-                                .send(Message::Text(format!(
+                                .send_t(Message::Text(format!(
                                     "trx:{TCI_RX},false;"
                                 )))
                                 .await;
                             client.set_transmitting(false);
-                            let _ = event_tx.send(TciEvent::Trx { state: false });
+                            let _ = event_tx.try_send(TciEvent::Trx { state: false });
+                        }
+                        TciCommand::Halt => {
+                            sink.send_t(Message::Text(format!("trx:{TCI_RX},false;")))
+                                .await
+                                .map_err(TciError::Send)?;
+                            client.set_transmitting(false);
+                            let _ = event_tx.try_send(TciEvent::Trx { state: false });
                         }
                         cmd => {
                             let wire = cmd
                                 .to_wire()
                                 .ok_or_else(|| TciError::Protocol("invalid command".into()))?;
-                            sink.send(Message::Text(wire))
+                            sink.send_t(Message::Text(wire))
                                 .await
-                                .map_err(|e| TciError::Send(e.to_string()))?;
+                                .map_err(TciError::Send)?;
                         }
                     }
                 }
@@ -967,20 +1052,17 @@ mod async_impl {
                 Some(frame) = audio_rx.recv() => {
                     // Raw TX frames only while keyed and still permitted.
                     if !(client.is_transmitting() && client.tx_permitted()) {
-                        let _ = event_tx.send(TciEvent::Error(
+                        let _ = event_tx.try_send(TciEvent::Error(
                             "dropped raw TX audio: not keyed/armed".into(),
                         ));
                         continue;
                     }
-                    sink.send(Message::Binary(frame))
+                    sink.send_t(Message::Binary(frame))
                         .await
-                        .map_err(|e| TciError::Send(e.to_string()))?;
+                        .map_err(TciError::Send)?;
                 }
-                else => break,
             }
         }
-
-        Ok(())
     }
 }
 

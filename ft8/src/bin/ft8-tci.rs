@@ -157,7 +157,7 @@ async fn async_main(tci_config: TciConfig, args: Args) -> Result<(), String> {
     if let Some(freq) = args.vfo_freq {
         handle
             .command_tx
-            .send(TciCommand::VfoFreq { freq })
+            .try_send(TciCommand::VfoFreq { freq })
             .map_err(|e| format!("send vfo: {e}"))?;
     }
 
@@ -201,8 +201,7 @@ async fn async_main(tci_config: TciConfig, args: Args) -> Result<(), String> {
                         );
                     }
                     Some(TciEvent::Disconnected) => {
-                        eprintln!("ft8-tci: disconnected");
-                        break;
+                        eprintln!("ft8-tci: disconnected (reconnecting; TX disarmed)");
                     }
                     Some(TciEvent::AudioRx) => {
                         // Audio received; decodes come via decode_rx.
@@ -287,7 +286,7 @@ fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, Str
                 .map_err(|_| "freq must be a number (Hz)".to_string())?;
             handle
                 .command_tx
-                .send(TciCommand::VfoFreq { freq })
+                .try_send(TciCommand::VfoFreq { freq })
                 .map_err(|e| format!("send vfo: {e}"))?;
             Ok(false)
         }
@@ -297,7 +296,7 @@ fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, Str
             }
             handle
                 .command_tx
-                .send(TciCommand::Modulation {
+                .try_send(TciCommand::Modulation {
                     mode: parts[1].to_string(),
                 })
                 .map_err(|e| format!("send modulation: {e}"))?;
@@ -310,7 +309,7 @@ fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, Str
             let state = parts[1].eq_ignore_ascii_case("true");
             handle
                 .command_tx
-                .send(TciCommand::Trx {
+                .try_send(TciCommand::Trx {
                     state,
                     source: TrxSource::Tci,
                 })
@@ -320,7 +319,7 @@ fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, Str
         "arm" => {
             handle
                 .command_tx
-                .send(TciCommand::SetArmed { armed: true })
+                .try_send(TciCommand::SetArmed { armed: true })
                 .map_err(|e| format!("send arm: {e}"))?;
             eprintln!("ft8-tci: armed (TX allowed)");
             Ok(false)
@@ -328,7 +327,7 @@ fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, Str
         "disarm" => {
             handle
                 .command_tx
-                .send(TciCommand::SetArmed { armed: false })
+                .try_send(TciCommand::SetArmed { armed: false })
                 .map_err(|e| format!("send disarm: {e}"))?;
             eprintln!("ft8-tci: disarmed (TX blocked)");
             Ok(false)
@@ -336,7 +335,7 @@ fn handle_stdin_command(handle: &tci::TciHandle, line: &str) -> Result<bool, Str
         "halt" => {
             handle
                 .command_tx
-                .send(TciCommand::Halt)
+                .try_send(TciCommand::Halt)
                 .map_err(|e| format!("send halt: {e}"))?;
             eprintln!("ft8-tci: halt (unkey + stop audio)");
             Ok(false)
