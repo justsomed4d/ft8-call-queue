@@ -35,9 +35,9 @@ const STREAM_TYPE_RX_AUDIO: u32 = 1;
 /// Stream type: transmit audio.
 const STREAM_TYPE_TX_AUDIO: u32 = 2;
 /// Audio format: signed 16-bit PCM.
-const AUDIO_FORMAT_INT16: u32 = 1;
+const AUDIO_FORMAT_INT16: u32 = 0;
 /// Audio format: 32-bit float.
-const AUDIO_FORMAT_FLOAT32: u32 = 2;
+const AUDIO_FORMAT_FLOAT32: u32 = 3;
 
 /// Error type for TCI operations.
 #[derive(Debug)]
@@ -234,7 +234,7 @@ impl Default for TciConfig {
 ///   offset 0..4   payload_length (u32 LE) — bytes of audio payload after header
 ///   offset 4..8   stream_type (u32 LE)    — 1=RX_AUDIO_STREAM, 2=TX_AUDIO_STREAM
 ///   offset 8..12  sample_rate (u32 LE)    — e.g. 12000
-///   offset 12..16 format (u32 LE)         — 1=int16, 2=float32
+///   offset 12..16 format (u32 LE)         — 0=int16, 3=float32 (TCI 2.1)
 ///   offset 16..20 channels (u32 LE)       — 1=mono, 2=stereo
 ///   offset 20..64 reserved / padding
 ///
@@ -435,14 +435,21 @@ impl TciClient {
 
     /// Check whether TX is permitted right now (armed + server allows + not already transmitting).
     pub fn tx_allowed(&self) -> bool {
-        self.armed && self.tx_enabled && !self.receive_only && !self.transmitting
+        self.tx_permitted() && !self.transmitting
+    }
+
+    /// Armed, server TX-enabled and not receive-only (ignores in-progress TX).
+    fn tx_permitted(&self) -> bool {
+        self.armed && self.tx_enabled && !self.receive_only
     }
 
     /// Encode a message for TX. Returns f32 audio at `config.sample_rate`.
     /// Arm-gated: returns `EncodeError::Message` if not armed.
     pub fn encode_tx(&self, message: &str, freq_hz: f32) -> Result<Vec<f32>, EncodeError> {
-        if !self.armed {
-            return Err(EncodeError::Message("TX not armed".into()));
+        if !self.tx_permitted() {
+            return Err(EncodeError::Message(
+                "TX not permitted (not armed / TX disabled / receive-only)".into(),
+            ));
         }
         self.session
             .encode_message(message, freq_hz, self.config.sample_rate)
@@ -831,6 +838,12 @@ mod async_impl {
                     match cmd {
                         TciCommand::SetArmed { armed } => {
                             client.set_armed(armed);
+                            if !armed {
+                                // Disarming must also unkey and stop any TX audio.
+                                sink.send(Message::Text(format!("trx:{TCI_RX},false;")))
+                                    .await
+                                    .map_err(|e| TciError::Send(e.to_string()))?;
+                            }
                             let _ = event_tx.send(TciEvent::Trx {
                                 state: client.is_transmitting(),
                             });
@@ -1089,12 +1102,12 @@ mod tests {
     #[test]
     fn stream_header_parse() {
         // Build a synthetic 64-byte header: length=1000, type=1(RX), rate=12000,
-        // format=1(int16), channels=1(mono), rest zero.
+        // format=0(int16), channels=1(mono), rest zero.
         let mut bytes = vec![0u8; STREAM_HEADER_SIZE];
         bytes[0..4].copy_from_slice(&1000u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&12000u32.to_le_bytes());
-        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&AUDIO_FORMAT_INT16.to_le_bytes());
         bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
 
         let header = StreamHeader::parse(&bytes).expect("header parse");
@@ -1240,5 +1253,16 @@ mod tests {
         // FT4 slots are 7.5 s; fractional part should be 0 or 0.5.
         let frac = (next * 2.0) - (next * 2.0).floor();
         assert!((frac - 0.0).abs() < 0.001 || (frac - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn encode_tx_blocked_in_receive_only_and_format_values() {
+        assert_eq!(AUDIO_FORMAT_INT16, 0);
+        assert_eq!(AUDIO_FORMAT_FLOAT32, 3);
+        let mut client = TciClient::new(TciConfig::default());
+        client.set_armed(true);
+        client.tx_enabled = true;
+        client.receive_only = true;
+        assert!(client.encode_tx("CQ K1ABC FN42", 1500.0).is_err());
     }
 }
