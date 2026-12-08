@@ -111,11 +111,12 @@ pub enum TciCommand {
     AudioStop,
     /// Set audio sample rate. Wire: `audio_samplerate:rate;`
     AudioSampleRate { rate: u32 },
-    /// Request RX audio stream sample type. Wire: `audio_stream_sample_type:<type>;`
-    AudioStreamSampleType { type_: u32 },
+    /// Request RX audio stream sample type. Wire: `audio_stream_sample_type:<int16|int24|int32|float32>;`
+    /// (a string on the text channel; the numeric enum is only for binary stream headers).
+    AudioStreamSampleType { type_: &'static str },
     /// Request RX audio stream channel count. Wire: `audio_stream_channels:<n>;`
     AudioStreamChannels { channels: u32 },
-    /// Halt: unkey transmitter and stop audio.
+    /// Halt: unkey the transmitter (RX audio keeps streaming).
     Halt,
     /// Set local TX arming state (client-side, not sent to server).
     SetArmed { armed: bool },
@@ -166,7 +167,7 @@ impl TciCommand {
             TciCommand::AudioStreamChannels { channels } => {
                 Some(format!("audio_stream_channels:{channels};"))
             }
-            TciCommand::Halt => Some(format!("trx:{TCI_RX},false;audio_stop:{TCI_RX};")),
+            TciCommand::Halt => Some(format!("trx:{TCI_RX},false;")),
             TciCommand::SetArmed { .. } => None, // client-local, not sent to server
             TciCommand::TxMessage { .. } => None, // handled internally, not a wire command
         }
@@ -691,7 +692,7 @@ mod async_impl {
         // modulation, then start audio.
         let init_cmds = [
             TciCommand::AudioStreamSampleType {
-                type_: AUDIO_FORMAT_INT16,
+                type_: "int16",
             },
             TciCommand::AudioStreamChannels { channels: 1 },
             TciCommand::AudioSampleRate {
@@ -744,6 +745,47 @@ mod async_impl {
         };
 
         Ok((handle, task))
+    }
+
+    /// Sleep `secs`, but react to `SetArmed{false}` / `Halt` immediately by
+    /// unkeying. Returns Ok(true) if the TX was cancelled. Other commands that
+    /// arrive meanwhile are dropped except harmless non-TX ones, which are sent.
+    async fn interruptible_sleep(
+        secs: f32,
+        command_rx: &mut mpsc::UnboundedReceiver<TciCommand>,
+        client: &mut TciClient,
+        sink: &mut futures::stream::SplitSink<WsStream, Message>,
+        event_tx: &mpsc::UnboundedSender<TciEvent>,
+    ) -> Result<bool, TciError> {
+        let sleep = tokio::time::sleep(std::time::Duration::from_secs_f32(secs.max(0.0)));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => return Ok(false),
+                cmd = command_rx.recv() => {
+                    match cmd {
+                        None => return Ok(true),
+                        Some(TciCommand::SetArmed { armed: true }) => client.set_armed(true),
+                        Some(c @ (TciCommand::SetArmed { armed: false } | TciCommand::Halt)) => {
+                            if let TciCommand::SetArmed { armed } = c {
+                                client.set_armed(armed);
+                            }
+                            sink.send(Message::Text(format!("trx:{TCI_RX},false;")))
+                                .await
+                                .map_err(|e| TciError::Send(e.to_string()))?;
+                            client.set_transmitting(false);
+                            let _ = event_tx.send(TciEvent::Trx { state: false });
+                            return Ok(true);
+                        }
+                        Some(_) => {
+                            let _ = event_tx.send(TciEvent::Error(
+                                "command ignored: TX in progress".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn run_loop(
@@ -849,7 +891,33 @@ mod async_impl {
                             });
                         }
                         TciCommand::TxMessage { message, freq_hz } => {
-                            // Key up with TCI audio source.
+                            // Encode first (arm-gated); never key before we have audio.
+                            let audio = match client.encode_tx(&message, freq_hz) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    let _ = event_tx.send(TciEvent::Error(format!(
+                                        "encode failed: {e}"
+                                    )));
+                                    continue;
+                                }
+                            };
+
+                            // Wait for the next TX slot boundary while UNKEYED,
+                            // staying responsive to disarm/halt.
+                            let next_slot = client.next_tx_slot_f32();
+                            let now = TciClient::utc_seconds_now_f32();
+                            let wait_secs = (next_slot - now).rem_euclid(86400.0);
+                            if interruptible_sleep(wait_secs, command_rx, client, sink, &event_tx).await? {
+                                continue;
+                            }
+                            if !client.tx_permitted() {
+                                let _ = event_tx.send(TciEvent::Error(
+                                    "TX no longer permitted at slot start".into(),
+                                ));
+                                continue;
+                            }
+
+                            // Key up with TCI audio source, then send audio.
                             let wire = TciCommand::Trx {
                                 state: true,
                                 source: TrxSource::Tci,
@@ -864,48 +932,18 @@ mod async_impl {
                             client.set_transmitting(true);
                             let _ = event_tx.send(TciEvent::Trx { state: true });
 
-                            // Encode the message (arm-gated inside encode_tx).
-                            let audio = match client.encode_tx(&message, freq_hz) {
-                                Ok(a) => a,
-                                Err(e) => {
-                                    let _ = sink
-                                        .send(Message::Text(format!(
-                                            "trx:{TCI_RX},false;"
-                                        )))
-                                        .await;
-                                    client.set_transmitting(false);
-                                    let _ = event_tx.send(TciEvent::Error(format!(
-                                        "encode failed: {e}"
-                                    )));
-                                    continue;
-                                }
-                            };
-
-                            // Wait for the next TX slot boundary.
-                            let next_slot = client.next_tx_slot_f32();
-                            let now = TciClient::utc_seconds_now_f32();
-                            let wait_secs = (next_slot - now).rem_euclid(86400.0);
-                            if wait_secs > 0.0 {
-                                tokio::time::sleep(
-                                    std::time::Duration::from_secs_f32(wait_secs),
-                                )
-                                .await;
-                            }
-
-                            // Send audio as a binary frame.
                             let frame =
                                 build_tx_audio_frame(client.audio_sample_rate, &audio);
                             sink.send(Message::Binary(frame))
                                 .await
                                 .map_err(|e| TciError::Send(e.to_string()))?;
 
-                            // Wait for the audio duration, then unkey.
+                            // Wait for the audio duration (interruptible), then unkey.
                             let duration_secs =
                                 audio.len() as f32 / client.audio_sample_rate as f32;
-                            tokio::time::sleep(
-                                std::time::Duration::from_secs_f32(duration_secs),
-                            )
-                            .await;
+                            if interruptible_sleep(duration_secs, command_rx, client, sink, &event_tx).await? {
+                                continue;
+                            }
 
                             let _ = sink
                                 .send(Message::Text(format!(
@@ -927,6 +965,13 @@ mod async_impl {
                 }
                 // Outgoing binary audio frames from the caller (TX audio queue).
                 Some(frame) = audio_rx.recv() => {
+                    // Raw TX frames only while keyed and still permitted.
+                    if !(client.is_transmitting() && client.tx_permitted()) {
+                        let _ = event_tx.send(TciEvent::Error(
+                            "dropped raw TX audio: not keyed/armed".into(),
+                        ));
+                        continue;
+                    }
                     sink.send(Message::Binary(frame))
                         .await
                         .map_err(|e| TciError::Send(e.to_string()))?;
@@ -998,10 +1043,14 @@ mod tests {
             TciCommand::AudioSampleRate { rate: 12000 }.to_wire(),
             Some("audio_samplerate:12000;".to_string())
         );
-        // Halt combines unkey + audio_stop
+        // Halt only unkeys; RX audio stays running.
         assert_eq!(
             TciCommand::Halt.to_wire(),
-            Some("trx:0,false;audio_stop:0;".to_string())
+            Some("trx:0,false;".to_string())
+        );
+        assert_eq!(
+            TciCommand::AudioStreamSampleType { type_: "int16" }.to_wire(),
+            Some("audio_stream_sample_type:int16;".to_string())
         );
     }
 
